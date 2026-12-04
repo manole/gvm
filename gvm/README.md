@@ -7,7 +7,11 @@ GVM is a JVM-inspired stack-based bytecode virtual machine built around **Goose-
 * **Inline Contiguous Layouts:** Structs, nested structs, slices (`[]T`), strings, flat hash maps, and closed-interface tagged unions live inline as raw bytes with zero internal heap pointers.
 * **Load-Time Bytecode Verifier:** Static dataflow verifier enforces structured `MARK`/`RESET` nesting, no dangling return references, outlives invariants, and stack-tip exclusivity before execution.
 
-See [SPEC.md](SPEC.md) for the full bytecode ISA, type layouts, and verifier specification.
+See [SPEC.md](SPEC.md) for the quick overview, or the detailed specification suite in [`spec/`](spec/):
+* [`spec/01-memory-model.md`](spec/01-memory-model.md) — `mmap` Data Stacks, packed 64-bit refs, exact inline byte layouts, and zero-GC idioms
+* [`spec/02-bytecode-isa.md`](spec/02-bytecode-isa.md) — Complete opcode reference table and `.gvm` v2 binary wire format
+* [`spec/03-verifier.md`](spec/03-verifier.md) — Abstract domain, dataflow join rules, formal safety invariants, and rejected counterexamples
+* [`spec/04-go-compiler.md`](spec/04-go-compiler.md) — Region inference, multi-stack coloring, Go feature translation, restrictions, and native AOT roadmap
 
 ---
 

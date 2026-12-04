@@ -1,5 +1,7 @@
 # GVM: Goose-Model Virtual Machine Specification (v0.2)
 
+> **Detailed Specification Suite:** See [`spec/01-memory-model.md`](spec/01-memory-model.md), [`spec/02-bytecode-isa.md`](spec/02-bytecode-isa.md), [`spec/03-verifier.md`](spec/03-verifier.md), and [`spec/04-go-compiler.md`](spec/04-go-compiler.md) for complete byte layouts, opcode tables, binary wire format, formal verifier rules, and Go compiler internals.
+
 GVM is a stack-based bytecode virtual machine inspired by the JVM, designed around **Goose-style zero-GC memory management**: no heap allocator, no garbage collector, no reference counting, inline contiguous data layouts, and load-time region/lifetime verification.
 
 ---
