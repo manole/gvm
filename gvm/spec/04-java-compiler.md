@@ -123,6 +123,8 @@ Because GVM has no heap or GC, the following standard Java patterns are **static
 4. **Concurrent open containers bound:** At most $K$ (default 8) Data Stacks can hold simultaneously growing containers per thread.
 5. **Open `Object` boxing, reflection, dynamic classloading & detached shared-memory threads:** Disallowed without a heap/GC.
 
+See [`05-java-limitations-and-examples.md`](05-java-limitations-and-examples.md) for the complete breakdown of architectural vs. v0.2 compiler limitations and side-by-side rejected/valid Java code examples.
+
 ---
 
 ## 4. Roadmap

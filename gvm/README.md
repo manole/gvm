@@ -12,6 +12,7 @@ See [SPEC.md](SPEC.md) for the quick overview, or the detailed specification sui
 * [`spec/02-bytecode-isa.md`](spec/02-bytecode-isa.md) — Complete opcode reference table and `.gvm` v2 binary wire format
 * [`spec/03-verifier.md`](spec/03-verifier.md) — Abstract domain, dataflow join rules, formal safety invariants, and rejected counterexamples
 * [`spec/04-java-compiler.md`](spec/04-java-compiler.md) — Region inference, multi-stack coloring, Java feature translation, restrictions, and native AOT roadmap
+* [`spec/05-java-limitations-and-examples.md`](spec/05-java-limitations-and-examples.md) — Zero-GC architectural & v0.2 compiler limitations with rejected vs. valid Java code examples
 
 ---
 
