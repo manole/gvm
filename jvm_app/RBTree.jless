@@ -1,6 +1,6 @@
 import java.util.ArrayList;
 
-// Zero-GC Red-Black Tree written in .jc (GC-less Java compiled to JVM .class).
+// Zero-GC Red-Black Tree written in .jless (GC-less Java compiled to JVM .class).
 // All nodes live inline in an off-heap MemorySegment Data Stack arena (ArrayList<RBNode>)
 // linked via 64-bit long indices (-1 = NIL, color: 0 = BLACK, 1 = RED).
 // Entire tree teardown on method return is a single O(1) RESET with 0 GC heap allocations.

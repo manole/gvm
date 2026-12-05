@@ -576,8 +576,8 @@ class TestGVM(unittest.TestCase):
             self.skipTest("java runtime not installed")
 
         root = Path(__file__).resolve().parent.parent.parent
-        jc_src = (root / "jvm_app" / "RBTree.jc").read_text(encoding="utf-8")
-        mod = compile_java(jc_src)
+        jless_src = (root / "jvm_app" / "RBTree.jless").read_text(encoding="utf-8")
+        mod = compile_java(jless_src)
         cls_bytes = compile_module_to_class(mod, "RBTree")
         self.assertEqual(cls_bytes[:4], b"\xca\xfe\xba\xbe")
 
@@ -616,7 +616,7 @@ class TestGVM(unittest.TestCase):
             )
             self.assertEqual(proc.stdout.strip().splitlines(), ["true", "[5, 9]"])
 
-    def test_pure_java_jc_compiler_builds_and_runs_on_hotspot(self) -> None:
+    def test_pure_java_jless_compiler_builds_and_runs_on_hotspot(self) -> None:
         import shutil
         import subprocess
         import tempfile
@@ -632,11 +632,11 @@ class TestGVM(unittest.TestCase):
             str(root / "gvm" / "compiler" / "Parser.java"),
             str(root / "gvm" / "compiler" / "Codegen.java"),
             str(root / "gvm" / "compiler" / "JvmClassEmitter.java"),
-            str(root / "gvm" / "compiler" / "JcCompiler.java"),
+            str(root / "gvm" / "compiler" / "JlessCompiler.java"),
         ]
 
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. Build the pure-Java .jc compiler + runtime
+            # 1. Build the pure-Java .jless compiler + runtime
             subprocess.run(
                 ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", tmp, *compiler_files],
                 check=True,
@@ -644,9 +644,9 @@ class TestGVM(unittest.TestCase):
                 text=True,
             )
 
-            # 2. Compile RBTree.jc using the pure-Java JcCompiler
+            # 2. Compile RBTree.jless using the pure-Java JlessCompiler
             subprocess.run(
-                ["java", "-cp", tmp, "gvm.compiler.JcCompiler", str(root / "jvm_app" / "RBTree.jc"), "-d", tmp],
+                ["java", "-cp", tmp, "gvm.compiler.JlessCompiler", str(root / "jvm_app" / "RBTree.jless"), "-d", tmp],
                 check=True,
                 capture_output=True,
                 text=True,

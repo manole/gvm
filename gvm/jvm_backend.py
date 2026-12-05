@@ -1,11 +1,11 @@
 """Direct GVM-to-JVM binary .class bytecode compiler (OpenJDK 22+/25 MemorySegment backend).
 
-Compiles verified zero-GC GVM Modules (from .jc / .java / .gvm) directly into standard JVM
+Compiles verified zero-GC GVM Modules (from .jless / .java / .gvm) directly into standard JVM
 .class files (0xCAFEBABE, version 49.0) backed by off-heap GvmRuntime Data Stacks.
 
-- Zero GC allocations inside compiled .jc methods (all refs are packed 64-bit JVM `long`s)
+- Zero GC allocations inside compiled .jless methods (all refs are packed 64-bit JVM `long`s)
 - Full HotSpot C2 JIT compilation & inlining of GvmRuntime off-heap MemorySegment ops
-- Auto-generated public Java bridge methods so regular Java classes call .jc classes directly
+- Auto-generated public Java bridge methods so regular Java classes call .jless classes directly
 """
 
 from __future__ import annotations

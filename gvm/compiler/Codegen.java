@@ -8,7 +8,7 @@ import java.util.*;
 
 /**
  * Region inference, multi-stack coloring, lifetime checking, and GVM bytecode generation
- * for zero-GC Java (.jc) programs.
+ * for zero-GC Java (.jless) programs.
  */
 public final class Codegen {
     private final List<StructDef> structs = new ArrayList<>();

@@ -5,7 +5,7 @@ import gvm.compiler.Bytecode.CompileException;
 import java.util.*;
 
 /**
- * Lexer, AST, and recursive-descent parser for the zero-GC Java (.jc) language subset.
+ * Lexer, AST, and recursive-descent parser for the zero-GC Java (.jless) language subset.
  */
 public final class Parser {
     // -----------------------------------------------------------------------

@@ -6,7 +6,7 @@ import java.lang.foreign.ValueLayout;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Zero-GC off-heap Data Stack runtime for GVM-compiled .jc classes running on HotSpot JVM.
+ * Zero-GC off-heap Data Stack runtime for GVM-compiled .jless classes running on HotSpot JVM.
  *
  * Each thread owns 8 contiguous off-heap MemorySegment Data Stacks (64 MiB each) invisible to
  * the JVM garbage collector. All hot-path operations allocate zero Java heap objects.

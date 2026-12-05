@@ -1,6 +1,6 @@
 /**
  * Identical Red-Black Tree algorithm written in standard GC Java (heap-allocated Node objects)
- * for apples-to-apples benchmarking against the zero-GC RBTree.jc compiled class.
+ * for apples-to-apples benchmarking against the zero-GC RBTree.jless compiled class.
  */
 public final class GcRBTree {
     static final class Node {

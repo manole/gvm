@@ -6,7 +6,7 @@ import java.util.Arrays;
 import java.util.TreeMap;
 
 /**
- * Real-JVM interop & benchmark application loading zero-GC RBTree.class (compiled from RBTree.jc)
+ * Real-JVM interop & benchmark application loading zero-GC RBTree.class (compiled from RBTree.jless)
  * alongside standard GC Java (GcRBTree.java & java.util.TreeMap) on HotSpot OpenJDK 25.
  */
 public class Main {
@@ -129,23 +129,23 @@ public class Main {
     public static void main(String[] args) {
         System.out.println("JVM: " + System.getProperty("java.vm.name") + " " + System.getProperty("java.version"));
 
-        // 1. Interop & Correctness Verification: regular Java calling .jc compiled class
-        boolean jcValid = RBTree.verifyTree(2_000);
+        // 1. Interop & Correctness Verification: regular Java calling .jless compiled class
+        boolean jlessValid = RBTree.verifyTree(2_000);
         boolean gcValid = GcRBTree.verifyTree(2_000);
         long[] filtered = RBTree.filterPositive(new long[]{-5, 10, -2, 25, 7, 0, -9, 42});
 
-        long jcCheck = RBTree.benchmarkInsertAndLookup(2_000, 2_500);
+        long jlessCheck = RBTree.benchmarkInsertAndLookup(2_000, 2_500);
         long gcCheck = GcRBTree.benchmarkInsertAndLookup(2_000, 2_500);
         long tmCheck = treeMapBenchmark(2_000, 2_500);
 
         System.out.println("\n--- Interop & Correctness Checks ---");
-        System.out.println("RBTree.jc verifyTree(2,000)   : " + jcValid);
-        System.out.println("GcRBTree  verifyTree(2,000)   : " + gcValid);
-        System.out.println("RBTree.jc filterPositive(...) : " + Arrays.toString(filtered));
-        System.out.println("Checksum match (jc == gc == TreeMap): "
-                + (jcCheck == gcCheck && gcCheck == tmCheck) + " (" + jcCheck + ")");
+        System.out.println("RBTree.jless verifyTree(2,000)   : " + jlessValid);
+        System.out.println("GcRBTree     verifyTree(2,000)   : " + gcValid);
+        System.out.println("RBTree.jless filterPositive(...) : " + Arrays.toString(filtered));
+        System.out.println("Checksum match (jless == gc == TreeMap): "
+                + (jlessCheck == gcCheck && gcCheck == tmCheck) + " (" + jlessCheck + ")");
 
-        if (!jcValid || !gcValid || jcCheck != gcCheck || gcCheck != tmCheck) {
+        if (!jlessValid || !gcValid || jlessCheck != gcCheck || gcCheck != tmCheck) {
             throw new AssertionError("Verification failed!");
         }
 
@@ -168,11 +168,11 @@ public class Main {
             printTableHeader(n, lookups, iters);
 
             rt.resetStats();
-            BenchResult jcRes = runBench("RBTree.jc (Zero-GC GVM)", warmup, iters,
+            BenchResult jlessRes = runBench("RBTree.jless (Zero-GC)", warmup, iters,
                     () -> RBTree.benchmarkInsertAndLookup(n, lookups));
-            long jcPeakBytes = rt.totalPeakBytes();
-            long jcFinalBytes = rt.totalFinalBytes();
-            long jcResets = rt.resets;
+            long jlessPeakBytes = rt.totalPeakBytes();
+            long jlessFinalBytes = rt.totalFinalBytes();
+            long jlessResets = rt.resets;
 
             BenchResult gcRes = runBench("GcRBTree.java (GC Heap)", warmup, iters,
                     () -> GcRBTree.benchmarkInsertAndLookup(n, lookups));
@@ -180,19 +180,19 @@ public class Main {
             BenchResult tmRes = runBench("java.util.TreeMap (GC)", warmup, iters,
                     () -> treeMapBenchmark(n, lookups));
 
-            if (jcRes.checksum != gcRes.checksum || gcRes.checksum != tmRes.checksum) {
+            if (jlessRes.checksum != gcRes.checksum || gcRes.checksum != tmRes.checksum) {
                 throw new AssertionError("Benchmark checksum mismatch!");
             }
 
-            printRow(jcRes);
+            printRow(jlessRes);
             printRow(gcRes);
             printRow(tmRes);
             System.out.printf(
                     "  [GVM Off-Heap Telemetry] peak=%.2f MB (S0=%.2f MB), final=%d B, O(1) RESETs=%,d%n",
-                    jcPeakBytes / (1024.0 * 1024.0),
+                    jlessPeakBytes / (1024.0 * 1024.0),
                     rt.peak[0] / (1024.0 * 1024.0),
-                    jcFinalBytes,
-                    jcResets
+                    jlessFinalBytes,
+                    jlessResets
             );
         }
     }

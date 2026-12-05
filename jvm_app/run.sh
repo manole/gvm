@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/jvm_app/build"
 mkdir -p "$BUILD_DIR"
 
-echo "[1/4] Building pure-Java GVM runtime & .jc compiler (gvm.compiler.JcCompiler)"
+echo "[1/4] Building pure-Java GVM runtime & .jless compiler (gvm.compiler.JlessCompiler)"
 java -m jdk.compiler/com.sun.tools.javac.Main \
     -d "$BUILD_DIR" \
     "$ROOT_DIR/gvm/runtime/GvmRuntime.java" \
@@ -14,10 +14,10 @@ java -m jdk.compiler/com.sun.tools.javac.Main \
     "$ROOT_DIR/gvm/compiler/Parser.java" \
     "$ROOT_DIR/gvm/compiler/Codegen.java" \
     "$ROOT_DIR/gvm/compiler/JvmClassEmitter.java" \
-    "$ROOT_DIR/gvm/compiler/JcCompiler.java"
+    "$ROOT_DIR/gvm/compiler/JlessCompiler.java"
 
-echo "[2/4] Compiling jvm_app/RBTree.jc -> $BUILD_DIR/RBTree.class (pure-Java zero-GC compiler)"
-java -cp "$BUILD_DIR" gvm.compiler.JcCompiler "$ROOT_DIR/jvm_app/RBTree.jc" -d "$BUILD_DIR"
+echo "[2/4] Compiling jvm_app/RBTree.jless -> $BUILD_DIR/RBTree.class (pure-Java zero-GC compiler)"
+java -cp "$BUILD_DIR" gvm.compiler.JlessCompiler "$ROOT_DIR/jvm_app/RBTree.jless" -d "$BUILD_DIR"
 
 echo "[3/4] Compiling regular Java app (GcRBTree.java, Main.java) against RBTree.class"
 java -m jdk.compiler/com.sun.tools.javac.Main \

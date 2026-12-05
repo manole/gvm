@@ -1,4 +1,4 @@
-"""CLI to compile zero-GC Java (.jc/.java) to GVM or JVM .class bytecode, disassemble, verify, and run."""
+"""CLI to compile zero-GC Java (.jless/.java) to GVM or JVM .class bytecode, disassemble, verify, and run."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from .vm import GVM
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="GVM: Goose-Model Zero-GC Virtual Machine & .jc Compiler")
-    parser.add_argument("source", help="Path to a .jc / .java source file or .gvm bytecode binary")
+    parser = argparse.ArgumentParser(description="GVM: Goose-Model Zero-GC Virtual Machine & .jless Compiler")
+    parser.add_argument("source", help="Path to a .jless / .java source file or .gvm bytecode binary")
     parser.add_argument("--disasm", action="store_true", help="Print disassembled GVM bytecode")
     parser.add_argument("--emit", metavar="OUT.gvm", help="Write serialized .gvm bytecode to file")
     parser.add_argument("--emit-class", metavar="OUT_DIR", help="Compile directly to a JVM .class file in OUT_DIR")

@@ -6,12 +6,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
- * Pure-Java CLI compiler for zero-GC .jc source files -> verified JVM .class bytecode.
+ * Pure-Java CLI compiler for zero-GC .jless source files -> verified JVM .class bytecode.
  *
  * Usage:
- *   java -cp <build> gvm.compiler.JcCompiler <source.jc> -d <out_dir> [--class-name <Name>]
+ *   java -cp <build> gvm.compiler.JlessCompiler <source.jless> -d <out_dir> [--class-name <Name>]
  */
-public final class JcCompiler {
+public final class JlessCompiler {
     public static Path compileFile(Path sourcePath, Path outDir, String className) throws Exception {
         String src = Files.readString(sourcePath);
         Module mod = Codegen.compile(src);
@@ -26,7 +26,7 @@ public final class JcCompiler {
 
     public static void main(String[] args) throws Exception {
         if (args.length == 0) {
-            System.err.println("Usage: JcCompiler <file.jc> [-d <out_dir>] [--class-name <Name>]");
+            System.err.println("Usage: JlessCompiler <file.jless> [-d <out_dir>] [--class-name <Name>]");
             System.exit(1);
         }
         Path source = null;
@@ -40,10 +40,10 @@ public final class JcCompiler {
             }
         }
         if (source == null) {
-            System.err.println("Missing source .jc file");
+            System.err.println("Missing source .jless file");
             System.exit(1);
         }
         Path outPath = compileFile(source, outDir, className);
-        System.out.println("Compiled (pure-Java JcCompiler) " + source + " -> " + outPath + " (" + Files.size(outPath) + " bytes)");
+        System.out.println("Compiled (pure-Java JlessCompiler) " + source + " -> " + outPath + " (" + Files.size(outPath) + " bytes)");
     }
 }
