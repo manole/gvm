@@ -1,6 +1,6 @@
 # 01 — GVM Memory Model & Inline Data Layouts
 
-GVM eliminates the traditional heap allocator, tracing garbage collector, and reference counter. All dynamic memory is managed deterministically through **compiler-directed, virtual-memory-backed Data Stacks** inspired by Wouter van Oortmerssen's **Goose** language.
+GVM eliminates the traditional JVM heap allocator, tracing garbage collector, and reference counter. All dynamic memory is managed deterministically through **compiler-directed, virtual-memory-backed Data Stacks** inspired by Wouter van Oortmerssen's **Goose** language.
 
 ---
 
@@ -21,21 +21,21 @@ Every GVM thread owns three disjoint memory regions:
 |    - Deallocation: sp = saved_mark         [O(1) bulk wipe]       |
 +-------------------------------------------------------------------+
 | 3. Static Read-Only Segment (stack_id = 0xFE / 'static)           |
-|    - Interned UTF-8 string literals                               |
+|    - Interned UTF-8 String literals                               |
 |    - Immutable for process lifetime; never invalidated by RESET   |
 +-------------------------------------------------------------------+
 ```
 
 ### Why Multiple Data Stacks ($S_0 \dots S_{K-1}$)?
 A single call stack cannot handle two common patterns without copying or a heap:
-1. **Caller-Owned Return Values (`r_out`):** When `FilterPositive(nums)` builds a return slice, it allocates the return elements directly onto a caller-provided stack (`r_out`), while placing temporary loop state on a separate scratch stack (`r_tmp`). On return, `RESET r_tmp` wipes all temporaries while leaving `r_out` intact.
-2. **Concurrently Growing Containers:** Two slices appended in the same loop (e.g., `evens` and `odds`) cannot share the same stack tip. The compiler colors interfering containers onto distinct Data Stacks ($S_a \neq S_b$), so both grow contiguously without relocating.
+1. **Caller-Owned Return Values (`r_out`):** When `filterPositive(nums)` builds a return `ArrayList<Long>`, it allocates the return elements directly onto a caller-provided stack (`r_out`), while placing temporary loop state on a separate scratch stack (`r_tmp`). On return, `RESET r_tmp` wipes all temporaries while leaving `r_out` intact.
+2. **Concurrently Growing Containers:** Two lists appended in the same loop (e.g., `evens` and `odds`) cannot share the same stack tip. The compiler colors interfering containers onto distinct Data Stacks ($S_a \neq S_b$), so both grow contiguously without relocating.
 
 ---
 
 ## 2. Reference Representation
 
-Every reference on the operand stack or in locals is a single packed **64-bit integer** (zero heap wrapper objects):
+Every reference on the operand stack or in locals is a single packed **64-bit integer** (zero JVM object headers or heap wrapper objects):
 
 ```text
  63       56 55                                                    0
@@ -46,7 +46,7 @@ Every reference on the operand stack or in locals is a single packed **64-bit in
 
 * `stack_id ∈ [0, K-1]`: index into the thread's Data Stacks.
 * `stack_id = 0xFE`: Static Read-Only Segment (`'static` lifetime).
-* **Stable Addresses:** Because a Data Stack's virtual base address never moves and containers only grow at the stack's tip, references into any struct, slice element, or open arena **never dangle due to reallocation**.
+* **Stable Addresses:** Because a Data Stack's virtual base address never moves and containers only grow at the stack's tip, references into any value object, `ArrayList` element, or open arena **never dangle due to reallocation**.
 
 ---
 
@@ -55,28 +55,28 @@ Every reference on the operand stack or in locals is a single packed **64-bit in
 All values are laid out contiguously with **no internal heap pointers** and **no object headers**. Every primitive slot and allocation boundary is 8-byte aligned.
 
 ### 3.1 Primitives
-* `i64`: 8-byte signed little-endian integer (`<q`).
-* `f64`: 8-byte IEEE-754 double (`<d`), bit-cast to 64-bit integer on the operand stack.
-* `bool`: 8-byte slot (`0` = `false`, `1` = `true`).
+* `i64` (`long`/`int`): 8-byte signed little-endian integer (`<q`).
+* `f64` (`double`): 8-byte IEEE-754 double (`<d`), bit-cast to 64-bit integer on the operand stack.
+* `bool` (`boolean`): 8-byte slot (`0` = `false`, `1` = `true`).
 
-### 3.2 Inline Structs & Nested Inline Structs
-Nested structs are flattened directly into their parent's byte range:
+### 3.2 Inline Value Classes, Records & Nested Inline Objects
+Nested value classes are flattened directly into their enclosing object's byte range (similar to Project Valhalla flattened value objects):
 
 ```text
-type Point struct { X int64; Y int64 }          // size = 16B
-type Rect  struct { Origin Point; Size Point }  // size = 32B
+class Point { long x; long y; }          // size = 16B
+class Rect  { Point origin; Point size; } // size = 32B
 
-Byte Offset:   0       8       16      24      32
-              +-------+-------+-------+-------+
-Rect layout:  | Orig.X| Orig.Y| Size.X| Size.Y|
-              +-------+-------+-------+-------+
-              ^               ^
-              ref<r, Rect>    GET_SUBSTRUCT_REF(1, off=16) -> ref<r, Point>
+Byte Offset:   0        8        16      24      32
+              +--------+--------+-------+-------+
+Rect layout:  | orig.x | orig.y | sz.x  | sz.y  |
+              +--------+--------+-------+-------+
+              ^                 ^
+              ref<r, Rect>      GET_SUBSTRUCT_REF(1, off=16) -> ref<r, Point>
 ```
 
-Accessing `r.Origin.X` performs zero allocation and zero pointer chasing—it simply adds the static field byte offset to `ref`.
+Accessing `r.origin.x` performs zero allocation and zero pointer chasing—it simply adds the static field byte offset to `ref`.
 
-### 3.3 Dynamic Vectors / Slices (`vec<T>`)
+### 3.3 Dynamic Vectors / Lists (`ArrayList<T>` / `vec<T>`)
 Allocated at the active tip of a Data Stack:
 
 ```text
@@ -87,9 +87,9 @@ vec<T>:       | len: u64 | elem_0 (inline)| elem_1 (inline)  |...|
 ```
 
 * On every `VEC_PUSH_*`, `sp` bumps by `sizeof(T)` and the `len` header at offset `0` is updated in place.
-* Because `len` is always current and addresses never move, an open `vec<T>` can be read, indexed, and mutated in place while still growing at the tip (enabling zero-GC arenas like `[]RBNode`).
+* Because `len` is always current and addresses never move, an open `vec<T>` can be read, indexed, and mutated in place while still growing at the tip (enabling zero-GC arenas like `ArrayList<RBNode>`).
 
-### 3.4 Inline Strings (`str`)
+### 3.4 Inline Strings (`String` / `str`)
 Identical layout in both the `'static` segment and Data Stacks:
 
 ```text
@@ -99,7 +99,7 @@ str:          | len: u64 | UTF-8 bytes + pad   |
               +----------+---------------------+
 ```
 
-### 3.5 Flat Inline Hash Map (`map[int64]int64`)
+### 3.5 Flat Inline Hash Map (`HashMap<Long, Long>`)
 An open-addressed linear-probing hash table allocated as a single contiguous block on a Data Stack:
 
 ```text
@@ -118,28 +118,28 @@ Each 24-byte slot:
 * Hash function: Fibonacci hashing `((key * 11400714819323198485) & 0xFFFFFFFFFFFFFFFF) & (cap - 1)`.
 * Freed in a single $O(1)$ `RESET` with zero per-entry teardown.
 
-### 3.6 Closed Interfaces (Inline Tagged Unions)
-Every closed interface `I` implemented by structs $\{T_0, T_1, \dots, T_{m-1}\}$ compiles to a fixed-size inline tagged union:
+### 3.6 Closed Interfaces (`sealed interface` → Inline Tagged Unions)
+Every `sealed interface I permits T0, T1, ...` implemented by value classes $\{T_0, T_1, \dots, T_{m-1}\}$ compiles to a fixed-size inline tagged union:
 
 ```text
 Byte Offset:   0          8                                  8 + max_k sizeof(T_k)
               +----------+----------------------------------+
-union I:      | tag: u64 | concrete struct bytes (inline)   |
+union I:      | tag: u64 | concrete class bytes (inline)    |
               +----------+----------------------------------+
 ```
 
-* `UNION_PACK` copies the concrete struct's inline bytes into `offset + 8` and writes `tag`.
+* `UNION_PACK` copies the concrete value object's inline bytes into `offset + 8` and writes `tag`.
 * `UNION_TAG` reads `tag` at `offset + 0`.
 * `UNION_UNPACK` returns `(stack_id, offset + 8)` with zero copying, inheriting the union's exact region and lifetime.
 
 ---
 
-## 4. Zero-GC Programming Idioms
+## 4. Zero-GC Java Programming Idioms
 
-| Traditional GC Pattern | Zero-GC GVM Pattern |
+| Traditional GC Java Pattern | Zero-GC GVM Pattern |
 | :--- | :--- |
-| Trees, linked lists, cyclic graphs (`*Node`) | Flat `[]Node` arena on a Data Stack + `int64` indices (`-1` = NIL) |
-| Per-request / per-frame heap allocations | Dedicated Data Stack wrapped in `MARK` / `RESET` per request/iteration |
+| Trees, linked lists, cyclic graphs (`Node next`) | Flat `ArrayList<Node>` arena on a Data Stack + `long` indices (`-1` = NIL) |
+| Per-request / per-frame heap allocations (`new Obj()`) | Dedicated Data Stack wrapped in `MARK` / `RESET` per request/iteration |
 | Long-lived caches with deletions | Fixed-capacity slot pool / generational index arena on a long-lived Data Stack |
-| Interface heap boxing (`Shape`) | Closed-interface inline tagged union (`UNION_PACK` / `UNION_UNPACK`) |
-| Detached goroutines sharing mutable pointers | Scoped goroutines (join before `RESET`) or flat byte-copy channels |
+| Interface heap boxing (`Shape`) | `sealed interface` inline tagged union (`UNION_PACK` / `UNION_UNPACK`) |
+| Unstructured threads sharing mutable heap graphs | Scoped virtual threads (`StructuredTaskScope`, join before `RESET`) or flat byte-copy queues |

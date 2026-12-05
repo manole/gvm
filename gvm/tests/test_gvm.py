@@ -1,7 +1,8 @@
-"""End-to-end tests for GVM v0.2: bytecode codec, load-time verifier, mmap VM, and Go compiler."""
+"""End-to-end tests for GVM v0.2: bytecode codec, load-time verifier, mmap VM, and Java compiler."""
 
 from __future__ import annotations
 
+from pathlib import Path
 import unittest
 
 from gvm.bytecode import (
@@ -16,90 +17,99 @@ from gvm.bytecode import (
     disassemble,
     serialize_module,
 )
-from gvm.go_compiler import CompileError, compile_go
+from gvm.java_compiler import CompileError, compile_java
 from gvm.verifier import VerificationError, verify_module
 from gvm.vm import GVM
 
 
 class TestGVM(unittest.TestCase):
-    def test_go_filter_positive_and_caller_out_region(self) -> None:
+    def test_java_filter_positive_and_caller_out_region(self) -> None:
         src = """
-        package main
+        import java.util.ArrayList;
 
-        func FilterPositive(nums []int64) []int64 {
-            var out []int64
-            for i := 0; i < len(nums); i++ {
-                if nums[i] > 0 {
-                    out = append(out, nums[i])
+        public class Main {
+            static ArrayList<Long> filterPositive(ArrayList<Long> nums) {
+                ArrayList<Long> out = new ArrayList<>();
+                for (long i = 0; i < nums.size(); i++) {
+                    if (nums.get(i) > 0) {
+                        out.add(nums.get(i));
+                    }
                 }
+                return out;
             }
-            return out
-        }
 
-        func main() {
-            var nums []int64
-            nums = append(nums, -3)
-            nums = append(nums, 4)
-            nums = append(nums, 0)
-            nums = append(nums, 9)
-            nums = append(nums, -1)
-            nums = append(nums, 12)
-            pos := FilterPositive(nums)
-            println(pos)
-            println(len(pos))
+            public static void main(String[] args) {
+                ArrayList<Long> nums = new ArrayList<>();
+                nums.add(-3);
+                nums.add(4);
+                nums.add(0);
+                nums.add(9);
+                nums.add(-1);
+                nums.add(12);
+                ArrayList<Long> pos = filterPositive(nums);
+                System.out.println(pos);
+                System.out.println(pos.size());
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         ret, out, stats = GVM().run(mod)
         self.assertIsNone(ret)
-        self.assertEqual(out, ["[4 9 12]", "3"])
+        self.assertEqual(out, ["[4, 9, 12]", "3"])
         self.assertEqual(stats.gc_pauses, 0)
         self.assertEqual(stats.heap_allocs, 0)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
-    def test_concurrent_growing_slices_multi_stack_coloring(self) -> None:
+    def test_concurrent_growing_lists_multi_stack_coloring(self) -> None:
         src = """
-        package main
+        import java.util.ArrayList;
 
-        func main() {
-            var evens []int64
-            var odds []int64
-            for i := 1; i <= 6; i++ {
-                if i % 2 == 0 {
-                    evens = append(evens, i)
-                } else {
-                    odds = append(odds, i)
+        public class Main {
+            public static void main(String[] args) {
+                ArrayList<Long> evens = new ArrayList<>();
+                ArrayList<Long> odds = new ArrayList<>();
+                for (long i = 1; i <= 6; i++) {
+                    if (i % 2 == 0) {
+                        evens.add(i);
+                    } else {
+                        odds.add(i);
+                    }
                 }
+                System.out.println(evens);
+                System.out.println(odds);
             }
-            println(evens)
-            println(odds)
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
-        self.assertEqual(out, ["[2 4 6]", "[1 3 5]"])
+        self.assertEqual(out, ["[2, 4, 6]", "[1, 3, 5]"])
         self.assertGreaterEqual(len([b for b in stats.peak_bytes if b > 0]), 2)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
     def test_constant_memory_across_many_iterations_via_reset(self) -> None:
         src = """
-        package main
+        public class Main {
+            static class Pair {
+                long a;
+                long b;
 
-        type Pair struct {
-            A int64
-            B int64
-        }
-
-        func main() {
-            total := 0
-            for i := 0; i < 1000; i++ {
-                p := Pair{A: i, B: i * 2}
-                total += p.A + p.B
+                Pair(long a, long b) {
+                    this.a = a;
+                    this.b = b;
+                }
             }
-            println(total)
+
+            public static void main(String[] args) {
+                long total = 0;
+                for (long i = 0; i < 1000; i++) {
+                    Pair p = new Pair(i, i * 2);
+                    total += p.a + p.b;
+                }
+                System.out.println(total);
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
         self.assertEqual(out, ["1498500"])
         self.assertGreaterEqual(stats.resets, 1000)
@@ -107,35 +117,42 @@ class TestGVM(unittest.TestCase):
         self.assertEqual(max(stats.peak_bytes), 16)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
-    def test_zero_gc_linked_list_with_inline_struct_arena(self) -> None:
+    def test_zero_gc_linked_list_with_inline_object_arena(self) -> None:
         src = """
-        package main
+        import java.util.ArrayList;
 
-        type Node struct {
-            Val  int64
-            Next int64
-        }
+        public class Main {
+            static class Node {
+                long val;
+                long next;
 
-        func SumList(nodes []Node, head int64) int64 {
-            acc := 0
-            cur := head
-            for cur >= 0 {
-                acc += nodes[cur].Val
-                cur = nodes[cur].Next
+                Node(long val, long next) {
+                    this.val = val;
+                    this.next = next;
+                }
             }
-            return acc
-        }
 
-        func main() {
-            var arena []Node
-            arena = append(arena, Node{Val: 10, Next: 1})
-            arena = append(arena, Node{Val: 20, Next: 2})
-            arena = append(arena, Node{Val: 30, Next: -1})
-            arena[1].Val = 25
-            println(SumList(arena, 0))
+            static long sumList(ArrayList<Node> nodes, long head) {
+                long acc = 0;
+                long cur = head;
+                while (cur >= 0) {
+                    acc += nodes.get(cur).val;
+                    cur = nodes.get(cur).next;
+                }
+                return acc;
+            }
+
+            public static void main(String[] args) {
+                ArrayList<Node> arena = new ArrayList<>();
+                arena.add(new Node(10, 1));
+                arena.add(new Node(20, 2));
+                arena.add(new Node(30, -1));
+                arena.get(1).val = 25;
+                System.out.println(sumList(arena, 0));
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
         self.assertEqual(out, ["65"])
         self.assertEqual(stats.gc_pauses, 0)
@@ -143,154 +160,178 @@ class TestGVM(unittest.TestCase):
 
     def test_strings_and_concat_on_data_stack(self) -> None:
         src = """
-        package main
+        public class Main {
+            static String greet(String name) {
+                return "Hello, " + name + "!";
+            }
 
-        func Greet(name string) string {
-            return "Hello, " + name + "!"
-        }
-
-        func main() {
-            msg := Greet("GooseVM")
-            println(msg)
-            println(len(msg))
-            println(msg == "Hello, GooseVM!")
+            public static void main(String[] args) {
+                String msg = greet("GooseVM");
+                System.out.println(msg);
+                System.out.println(msg.length());
+                System.out.println(msg.equals("Hello, GooseVM!"));
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
         self.assertEqual(out, ["Hello, GooseVM!", "15", "true"])
         self.assertEqual(stats.gc_pauses, 0)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
-    def test_float64_and_slice_f64(self) -> None:
+    def test_double_and_arraylist_double(self) -> None:
         src = """
-        package main
+        import java.util.ArrayList;
 
-        func Mean(xs []float64) float64 {
-            sum := 0.0
-            for _, v := range xs {
-                sum += v
+        public class Main {
+            static double mean(ArrayList<Double> xs) {
+                double sum = 0.0;
+                for (double v : xs) {
+                    sum += v;
+                }
+                return sum / (double) xs.size();
             }
-            return sum / float64(len(xs))
-        }
 
-        func main() {
-            var xs []float64
-            xs = append(xs, 1.5)
-            xs = append(xs, 2.5)
-            xs = append(xs, 5.0)
-            println(Mean(xs))
-            println(int64(Mean(xs)))
+            public static void main(String[] args) {
+                ArrayList<Double> xs = new ArrayList<>();
+                xs.add(1.5);
+                xs.add(2.5);
+                xs.add(5.0);
+                System.out.println(mean(xs));
+                System.out.println((long) mean(xs));
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
         self.assertEqual(out, ["3", "3"])
         self.assertEqual(stats.gc_pauses, 0)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
-    def test_flat_inline_map(self) -> None:
+    def test_flat_inline_hashmap(self) -> None:
         src = """
-        package main
+        import java.util.HashMap;
 
-        func main() {
-            m := make(map[int64]int64, 32)
-            m[10] = 100
-            m[20] = 200
-            m[30] = 300
-            m[20] = 250
-            println(m[10])
-            println(m[20])
-            println(len(m))
-            delete(m, 20)
-            println(m[20])
-            println(len(m))
+        public class Main {
+            public static void main(String[] args) {
+                HashMap<Long, Long> m = new HashMap<>(32);
+                m.put(10, 100);
+                m.put(20, 200);
+                m.put(30, 300);
+                m.put(20, 250);
+                System.out.println(m.get(10));
+                System.out.println(m.get(20));
+                System.out.println(m.size());
+                m.remove(20);
+                System.out.println(m.get(20));
+                System.out.println(m.size());
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
         self.assertEqual(out, ["100", "250", "3", "0", "2"])
         self.assertEqual(stats.gc_pauses, 0)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
-    def test_nested_inline_structs_and_methods(self) -> None:
+    def test_nested_inline_value_classes_and_methods(self) -> None:
         src = """
-        package main
+        public class Main {
+            static class Point {
+                long x;
+                long y;
 
-        type Point struct {
-            X int64
-            Y int64
-        }
+                Point(long x, long y) {
+                    this.x = x;
+                    this.y = y;
+                }
 
-        type Rect struct {
-            Origin Point
-            Size   Point
-        }
+                void move(long dx, long dy) {
+                    this.x += dx;
+                    this.y += dy;
+                }
+            }
 
-        func (p *Point) Move(dx int64, dy int64) {
-            p.X += dx
-            p.Y += dy
-        }
+            static class Rect {
+                Point origin;
+                Point size;
 
-        func (r Rect) Area() int64 {
-            return r.Size.X * r.Size.Y
-        }
+                Rect(Point origin, Point size) {
+                    this.origin = origin;
+                    this.size = size;
+                }
 
-        func main() {
-            r := Rect{Origin: Point{X: 2, Y: 3}, Size: Point{X: 10, Y: 4}}
-            r.Origin.Move(5, 7)
-            println(r.Origin.X)
-            println(r.Origin.Y)
-            println(r.Area())
-            r.Size = Point{X: 6, Y: 7}
-            println(r.Area())
+                long area() {
+                    return this.size.x * this.size.y;
+                }
+            }
+
+            public static void main(String[] args) {
+                Rect r = new Rect(new Point(2, 3), new Point(10, 4));
+                r.origin.move(5, 7);
+                System.out.println(r.origin.x);
+                System.out.println(r.origin.y);
+                System.out.println(r.area());
+                r.size = new Point(6, 7);
+                System.out.println(r.area());
+            }
         }
         """
-        mod = compile_go(src)
-        # Rect is 32 contiguous bytes (Origin@0: 16B, Size@16: 16B) with zero internal pointers
-        self.assertEqual(mod.structs[1].byte_size, 32)
+        mod = compile_java(src)
+        # Rect is 32 contiguous bytes (origin@0: 16B, size@16: 16B) with zero internal pointers
+        rect_struct = next(s for s in mod.structs if s.name == "Rect")
+        self.assertEqual(rect_struct.byte_size, 32)
         _, out, stats = GVM().run(mod)
         self.assertEqual(out, ["7", "10", "40", "42"])
         self.assertEqual(stats.gc_pauses, 0)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
-    def test_closed_interface_inline_tagged_union(self) -> None:
+    def test_sealed_interface_inline_tagged_union(self) -> None:
         src = """
-        package main
-
-        type Shape interface {
-            Area() int64
+        sealed interface Shape permits Rect, Square {
+            long area();
         }
 
-        type Rect struct {
-            W int64
-            H int64
+        final class Rect implements Shape {
+            long w;
+            long h;
+
+            Rect(long w, long h) {
+                this.w = w;
+                this.h = h;
+            }
+
+            public long area() {
+                return w * h;
+            }
         }
 
-        type Square struct {
-            Side int64
+        final class Square implements Shape {
+            long side;
+
+            Square(long side) {
+                this.side = side;
+            }
+
+            public long area() {
+                return side * side;
+            }
         }
 
-        func (r Rect) Area() int64 {
-            return r.W * r.H
-        }
+        public class Main {
+            static long doubleArea(Shape s) {
+                return s.area() * 2;
+            }
 
-        func (s Square) Area() int64 {
-            return s.Side * s.Side
-        }
-
-        func DoubleArea(s Shape) int64 {
-            return s.Area() * 2
-        }
-
-        func main() {
-            r := Rect{W: 3, H: 5}
-            sq := Square{Side: 4}
-            println(DoubleArea(r))
-            println(DoubleArea(sq))
+            public static void main(String[] args) {
+                Rect r = new Rect(3, 5);
+                Square sq = new Square(4);
+                System.out.println(doubleArea(r));
+                System.out.println(doubleArea(sq));
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         self.assertEqual(len(mod.unions), 1)
         self.assertEqual(mod.unions[0].name, "Shape")
         # 8B tag + max(16B Rect, 8B Square) = 24B inline tagged union
@@ -300,74 +341,85 @@ class TestGVM(unittest.TestCase):
         self.assertEqual(stats.gc_pauses, 0)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
-    def test_multiple_returns_defer_switch_break_continue_range(self) -> None:
+    def test_records_try_finally_switch_break_continue_foreach(self) -> None:
         src = """
-        package main
+        import java.util.ArrayList;
 
-        func DivMod(a int64, b int64) (int64, int64) {
-            return a / b, a % b
-        }
+        public class Main {
+            record DivResult(long quot, long rem) {}
 
-        func Classify(n int64) string {
-            switch n {
-            case 1, 2:
-                return "small"
-            case 3:
-                return "three"
-            default:
-                return "other"
+            static DivResult divMod(long a, long b) {
+                return new DivResult(a / b, a % b);
             }
-        }
 
-        func WithDefer() int64 {
-            defer println(200)
-            defer println(100)
-            return 42
-        }
-
-        func main() {
-            q, r := DivMod(17, 5)
-            println(q)
-            println(r)
-
-            println(Classify(2))
-            println(Classify(3))
-            println(Classify(9))
-
-            res := WithDefer()
-            println(res)
-
-            var xs []int64
-            for i := 0; i < 10; i++ {
-                if i % 2 == 0 {
-                    continue
+            static String classify(long n) {
+                switch (n) {
+                    case 1, 2:
+                        return "small";
+                    case 3:
+                        return "three";
+                    default:
+                        return "other";
                 }
-                if i > 7 {
-                    break
+            }
+
+            static long withFinally() {
+                try {
+                    try {
+                        return 42;
+                    } finally {
+                        System.out.println(100);
+                    }
+                } finally {
+                    System.out.println(200);
                 }
-                xs = append(xs, i)
             }
-            sum := 0
-            for idx, v := range xs {
-                sum += idx + v
+
+            public static void main(String[] args) {
+                DivResult dr = divMod(17, 5);
+                System.out.println(dr.quot());
+                System.out.println(dr.rem());
+
+                System.out.println(classify(2));
+                System.out.println(classify(3));
+                System.out.println(classify(9));
+
+                long res = withFinally();
+                System.out.println(res);
+
+                ArrayList<Long> xs = new ArrayList<>();
+                for (long i = 0; i < 10; i++) {
+                    if (i % 2 == 0) {
+                        continue;
+                    }
+                    if (i > 7) {
+                        break;
+                    }
+                    xs.add(i);
+                }
+                long sum = 0;
+                long idx = 0;
+                for (long v : xs) {
+                    sum += idx + v;
+                    idx++;
+                }
+                System.out.println(xs);
+                System.out.println(sum);
             }
-            println(xs)
-            println(sum)
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
         self.assertEqual(
             out,
-            ["3", "2", "small", "three", "other", "100", "200", "42", "[1 3 5 7]", "22"],
+            ["3", "2", "small", "three", "other", "100", "200", "42", "[1, 3, 5, 7]", "22"],
         )
         self.assertEqual(stats.gc_pauses, 0)
         self.assertTrue(all(b == 0 for b in stats.final_bytes))
 
     def test_red_black_tree_example(self) -> None:
-        from pathlib import Path
-        src = (Path(__file__).resolve().parent.parent / "examples" / "rbtree.go").read_text(encoding="utf-8")
-        mod = compile_go(src)
+        src = (Path(__file__).resolve().parent.parent / "examples" / "RBTree.java").read_text(encoding="utf-8")
+        mod = compile_java(src)
         _, out, stats = GVM().run(mod)
         self.assertEqual(
             out,
@@ -375,8 +427,8 @@ class TestGVM(unittest.TestCase):
                 "RB-Tree valid:", "true",
                 "Node count:", "50",
                 "Black height:", "5",
-                "Search(25):", "2500", "true",
-                "Search(99):", "0", "false",
+                "search(25):", "2500", "true",
+                "search(99):", "0", "false",
             ],
         )
         # 8B vec header + 50 * 48B RBNode = 2408B exact inline arena footprint
@@ -388,17 +440,21 @@ class TestGVM(unittest.TestCase):
 
     def test_binary_serialization_roundtrip(self) -> None:
         src = """
-        package main
-        type Shape interface { Area() int64 }
-        type Box struct { W int64; H int64 }
-        func (b Box) Area() int64 { return b.W * b.H }
-        func Eval(s Shape) int64 { return s.Area() }
-        func main() {
-            println("ok")
-            println(Eval(Box{W: 6, H: 7}))
+        sealed interface Shape permits Box {
+            long area();
+        }
+        record Box(long w, long h) implements Shape {
+            public long area() { return w * h; }
+        }
+        public class Main {
+            static long eval(Shape s) { return s.area(); }
+            public static void main(String[] args) {
+                System.out.println("ok");
+                System.out.println(eval(new Box(6, 7)));
+            }
         }
         """
-        mod = compile_go(src)
+        mod = compile_java(src)
         raw = serialize_module(mod)
         mod2 = deserialize_module(raw)
         self.assertIn("union #0 Shape", disassemble(mod2))
@@ -407,35 +463,51 @@ class TestGVM(unittest.TestCase):
 
     def test_compiler_rejects_inner_scope_escape(self) -> None:
         src = """
-        package main
-
-        type Box struct {
-            V int64
-        }
-
-        func main() {
-            outer := &Box{V: 1}
-            for i := 0; i < 1; i++ {
-                inner := &Box{V: 2}
-                outer = inner
+        public class Main {
+            static class Box {
+                long v;
+                Box(long v) { this.v = v; }
             }
-            println(outer.V)
+
+            public static void main(String[] args) {
+                Box outer = new Box(1);
+                for (long i = 0; i < 1; i++) {
+                    Box inner = new Box(2);
+                    outer = inner;
+                }
+                System.out.println(outer.v);
+            }
         }
         """
         with self.assertRaises(CompileError) as ctx:
-            compile_go(src)
+            compile_java(src)
         self.assertIn("lifetime escape violation", str(ctx.exception))
 
-    def test_compiler_rejects_heap_pointer_inside_struct(self) -> None:
+    def test_compiler_rejects_recursive_reference_inside_value_class(self) -> None:
         src = """
-        package main
-        type BadNode struct {
-            Next *BadNode
+        public class Main {
+            static class BadNode {
+                BadNode next;
+            }
+            public static void main(String[] args) {}
         }
-        func main() {}
         """
         with self.assertRaises(CompileError):
-            compile_go(src)
+            compile_java(src)
+
+    def test_compiler_rejects_collection_field_inside_value_class(self) -> None:
+        src = """
+        import java.util.ArrayList;
+
+        public class Main {
+            static class BadHolder {
+                ArrayList<Long> items;
+            }
+            public static void main(String[] args) {}
+        }
+        """
+        with self.assertRaises(CompileError):
+            compile_java(src)
 
     def test_verifier_rejects_dangling_return_ref(self) -> None:
         st = StructDef("Item", [FieldDef("x", ValueType.i64())])

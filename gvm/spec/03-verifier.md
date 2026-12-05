@@ -83,7 +83,7 @@ For `INVOKE callee [r_0, ..., r_{m-1}]`:
 1. Compute `callee_mut_regions`: the set of callee regions that appear as the target of any allocating/marking opcode (`MARK`, `RESET`, `ALLOC_STRUCT`, `VEC_OPEN_*`, `STR_CONCAT`, `MAP_NEW`, `UNION_PACK`) inside `callee`.
 2. For every callee region `c_r` mapped to caller region `cr = region_map[c_r]`:
    * If `open_vecs[cr] is not None` and `c_r ∈ callee_mut_regions`, **REJECT**.
-   * Conversely, if `c_r ∉ callee_mut_regions` (e.g., `callee` only reads/mutates existing elements of an open arena like `RotateLeft(nodes, ...)`), passing `cr` is **proven safe**!
+   * Conversely, if `c_r ∉ callee_mut_regions` (e.g., `callee` only reads/mutates existing elements of an open arena like `rotateLeft(nodes, ...)`), passing `cr` is **proven safe**!
 3. Every returned `ref<c_r, T>` is remapped to caller region `out_r = region_map[c_r]` with `mark_depth = marks[out_r]`.
 
 ---

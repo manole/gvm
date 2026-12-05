@@ -587,7 +587,7 @@ class GVM:
                         struct.unpack_from("<q", ds.mem, off + SLOT_SIZE + i * SLOT_SIZE)[0]
                         for i in range(length)
                     ]
-                    output.append("[" + " ".join(str(e) for e in elems) + "]")
+                    output.append("[" + ", ".join(str(e) for e in elems) + "]")
 
                 else:
                     raise VMRuntimeError(f"Unknown opcode {op}")

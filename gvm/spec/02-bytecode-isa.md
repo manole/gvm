@@ -28,7 +28,7 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 | `0x11` | `SUB` | `[ a, b -> a - b ]` | `i64` subtraction |
 | `0x12` | `MUL` | `[ a, b -> a * b ]` | `i64` multiplication |
 | `0x13` | `DIV` | `[ a, b -> a / b ]` | Truncates toward zero; traps on `b == 0` |
-| `0x14` | `MOD` | `[ a, b -> a % b ]` | Go remainder semantics; traps on `b == 0` |
+| `0x14` | `MOD` | `[ a, b -> a % b ]` | Java remainder semantics (truncates toward zero); traps on `b == 0` |
 | `0x15` | `NEG` | `[ a -> -a ]` | `i64` negation |
 | `0x16`–`0x1B` | `EQ`, `NEQ`, `LT`, `LE`, `GT`, `GE` | `[ a, b -> bool ]` | `EQ`/`NEQ` accept `i64` or `bool`; ordering ops require `i64` |
 | `0x1C` | `NOT` | `[ a -> !a ]` | Boolean negation |
