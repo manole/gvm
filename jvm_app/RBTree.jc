@@ -1,0 +1,257 @@
+import java.util.ArrayList;
+
+// Zero-GC Red-Black Tree written in .jc (GC-less Java compiled to JVM .class).
+// All nodes live inline in an off-heap MemorySegment Data Stack arena (ArrayList<RBNode>)
+// linked via 64-bit long indices (-1 = NIL, color: 0 = BLACK, 1 = RED).
+// Entire tree teardown on method return is a single O(1) RESET with 0 GC heap allocations.
+
+public class RBTree {
+    static class RBNode {
+        long key;
+        long val;
+        long color;
+        long left;
+        long right;
+        long parent;
+
+        RBNode(long key, long val, long color, long left, long right, long parent) {
+            this.key = key;
+            this.val = val;
+            this.color = color;
+            this.left = left;
+            this.right = right;
+            this.parent = parent;
+        }
+    }
+
+    record VerifyResult(long blackHeight, boolean valid) {}
+
+    static boolean isRed(ArrayList<RBNode> nodes, long idx) {
+        if (idx < 0) {
+            return false;
+        }
+        return nodes.get(idx).color == 1;
+    }
+
+    static long rotateLeft(ArrayList<RBNode> nodes, long root, long x) {
+        long y = nodes.get(x).right;
+        nodes.get(x).right = nodes.get(y).left;
+        if (nodes.get(y).left >= 0) {
+            nodes.get(nodes.get(y).left).parent = x;
+        }
+        nodes.get(y).parent = nodes.get(x).parent;
+        if (nodes.get(x).parent < 0) {
+            root = y;
+        } else if (x == nodes.get(nodes.get(x).parent).left) {
+            nodes.get(nodes.get(x).parent).left = y;
+        } else {
+            nodes.get(nodes.get(x).parent).right = y;
+        }
+        nodes.get(y).left = x;
+        nodes.get(x).parent = y;
+        return root;
+    }
+
+    static long rotateRight(ArrayList<RBNode> nodes, long root, long y) {
+        long x = nodes.get(y).left;
+        nodes.get(y).left = nodes.get(x).right;
+        if (nodes.get(x).right >= 0) {
+            nodes.get(nodes.get(x).right).parent = y;
+        }
+        nodes.get(x).parent = nodes.get(y).parent;
+        if (nodes.get(y).parent < 0) {
+            root = x;
+        } else if (y == nodes.get(nodes.get(y).parent).right) {
+            nodes.get(nodes.get(y).parent).right = x;
+        } else {
+            nodes.get(nodes.get(y).parent).left = x;
+        }
+        nodes.get(x).right = y;
+        nodes.get(y).parent = x;
+        return root;
+    }
+
+    static long fixInsert(ArrayList<RBNode> nodes, long root, long z) {
+        while (nodes.get(z).parent >= 0 && nodes.get(nodes.get(z).parent).color == 1) {
+            long p = nodes.get(z).parent;
+            long gp = nodes.get(p).parent;
+            if (gp < 0) {
+                break;
+            }
+            if (p == nodes.get(gp).left) {
+                long uncle = nodes.get(gp).right;
+                if (isRed(nodes, uncle)) {
+                    nodes.get(p).color = 0;
+                    nodes.get(uncle).color = 0;
+                    nodes.get(gp).color = 1;
+                    z = gp;
+                } else {
+                    if (z == nodes.get(p).right) {
+                        z = p;
+                        root = rotateLeft(nodes, root, z);
+                        p = nodes.get(z).parent;
+                        gp = nodes.get(p).parent;
+                    }
+                    nodes.get(p).color = 0;
+                    nodes.get(gp).color = 1;
+                    root = rotateRight(nodes, root, gp);
+                }
+            } else {
+                long uncle = nodes.get(gp).left;
+                if (isRed(nodes, uncle)) {
+                    nodes.get(p).color = 0;
+                    nodes.get(uncle).color = 0;
+                    nodes.get(gp).color = 1;
+                    z = gp;
+                } else {
+                    if (z == nodes.get(p).left) {
+                        z = p;
+                        root = rotateRight(nodes, root, z);
+                        p = nodes.get(z).parent;
+                        gp = nodes.get(p).parent;
+                    }
+                    nodes.get(p).color = 0;
+                    nodes.get(gp).color = 1;
+                    root = rotateLeft(nodes, root, gp);
+                }
+            }
+        }
+        nodes.get(root).color = 0;
+        return root;
+    }
+
+    static long linkAndFix(ArrayList<RBNode> nodes, long root, long z) {
+        long key = nodes.get(z).key;
+        long y = -1;
+        long x = root;
+        while (x >= 0) {
+            y = x;
+            if (key < nodes.get(x).key) {
+                x = nodes.get(x).left;
+            } else if (key > nodes.get(x).key) {
+                x = nodes.get(x).right;
+            } else {
+                nodes.get(x).val = nodes.get(z).val;
+                return root;
+            }
+        }
+        nodes.get(z).parent = y;
+        if (y < 0) {
+            root = z;
+        } else if (key < nodes.get(y).key) {
+            nodes.get(y).left = z;
+        } else {
+            nodes.get(y).right = z;
+        }
+        return fixInsert(nodes, root, z);
+    }
+
+    static long searchVal(ArrayList<RBNode> nodes, long root, long key) {
+        long cur = root;
+        while (cur >= 0) {
+            long ck = nodes.get(cur).key;
+            if (key == ck) {
+                return nodes.get(cur).val;
+            }
+            if (key < ck) {
+                cur = nodes.get(cur).left;
+            } else {
+                cur = nodes.get(cur).right;
+            }
+        }
+        return -1;
+    }
+
+    static VerifyResult verifyRB(ArrayList<RBNode> nodes, long idx, long minKey, long maxKey) {
+        if (idx < 0) {
+            return new VerifyResult(1, true);
+        }
+        long k = nodes.get(idx).key;
+        if (k <= minKey || k >= maxKey) {
+            return new VerifyResult(0, false);
+        }
+        long l = nodes.get(idx).left;
+        long r = nodes.get(idx).right;
+        if (nodes.get(idx).color == 1) {
+            if (isRed(nodes, l) || isRed(nodes, r)) {
+                return new VerifyResult(0, false);
+            }
+        }
+        VerifyResult leftRes = verifyRB(nodes, l, minKey, k);
+        if (!leftRes.valid) {
+            return new VerifyResult(0, false);
+        }
+        VerifyResult rightRes = verifyRB(nodes, r, k, maxKey);
+        if (!rightRes.valid || leftRes.blackHeight != rightRes.blackHeight) {
+            return new VerifyResult(0, false);
+        }
+        if (nodes.get(idx).color == 0) {
+            return new VerifyResult(leftRes.blackHeight + 1, true);
+        }
+        return new VerifyResult(leftRes.blackHeight, true);
+    }
+
+    static long countNodes(ArrayList<RBNode> nodes, long idx) {
+        if (idx < 0) {
+            return 0;
+        }
+        return 1 + countNodes(nodes, nodes.get(idx).left) + countNodes(nodes, nodes.get(idx).right);
+    }
+
+    // --- Public entry points called directly from regular Java (Main.java) ---
+
+    public static boolean verifyTree(long n) {
+        ArrayList<RBNode> nodes = new ArrayList<>();
+        long root = -1;
+        for (long i = 0; i < n; i++) {
+            long k = (i * 2654435761L) % 1000000007L;
+            long idx = nodes.size();
+            nodes.add(new RBNode(k, k * 3L + 7L, 1, -1, -1, -1));
+            root = linkAndFix(nodes, root, idx);
+        }
+        boolean rootIsBlack = nodes.get(root).color == 0;
+        VerifyResult vr = verifyRB(nodes, root, -1, 1000000008L);
+        long count = countNodes(nodes, root);
+        return rootIsBlack && vr.valid && count == n;
+    }
+
+    public static long benchmarkInsertAndLookup(long n, long lookups) {
+        ArrayList<RBNode> nodes = new ArrayList<>();
+        long root = -1;
+
+        for (long i = 0; i < n; i++) {
+            long k = (i * 2654435761L) % 1000000007L;
+            long idx = nodes.size();
+            nodes.add(new RBNode(k, k * 3L + 7L, 1, -1, -1, -1));
+            root = linkAndFix(nodes, root, idx);
+        }
+
+        long checksum = 0;
+        for (long j = 0; j < lookups; j++) {
+            long q = (j * 2654435761L) % 1000000007L;
+            long v = searchVal(nodes, root, q);
+            if (v >= 0) {
+                checksum += v;
+            }
+        }
+        return checksum;
+    }
+
+    public static ArrayList<Long> filterPositive(ArrayList<Long> nums) {
+        ArrayList<Long> out = new ArrayList<>();
+        for (long i = 0; i < nums.size(); i++) {
+            long v = nums.get(i);
+            if (v > 0) {
+                out.add(v);
+            }
+        }
+        return out;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("verifyTree(500):");
+        System.out.println(verifyTree(500));
+        System.out.println("benchmarkInsertAndLookup(500, 500):");
+        System.out.println(benchmarkInsertAndLookup(500, 500));
+    }
+}

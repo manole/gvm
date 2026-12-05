@@ -18,6 +18,7 @@ from gvm.bytecode import (
     serialize_module,
 )
 from gvm.java_compiler import CompileError, compile_java
+from gvm.jvm_backend import compile_module_to_class, emit_class_file
 from gvm.verifier import VerificationError, verify_module
 from gvm.vm import GVM
 
@@ -564,6 +565,135 @@ class TestGVM(unittest.TestCase):
         with self.assertRaises(VerificationError) as ctx:
             verify_module(mod)
         self.assertIn("already open", str(ctx.exception))
+
+
+    def test_jvm_class_backend_compiles_and_runs_on_hotspot(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+
+        if shutil.which("java") is None:
+            self.skipTest("java runtime not installed")
+
+        root = Path(__file__).resolve().parent.parent.parent
+        jc_src = (root / "jvm_app" / "RBTree.jc").read_text(encoding="utf-8")
+        mod = compile_java(jc_src)
+        cls_bytes = compile_module_to_class(mod, "RBTree")
+        self.assertEqual(cls_bytes[:4], b"\xca\xfe\xba\xbe")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            emit_class_file(mod, "RBTree", tmp)
+            # Compile GvmRuntime + a tiny regular Java caller
+            caller_src = Path(tmp) / "Caller.java"
+            caller_src.write_text(
+                """
+                import java.util.Arrays;
+                public class Caller {
+                    public static void main(String[] args) {
+                        System.out.println(RBTree.verifyTree(200));
+                        System.out.println(Arrays.toString(RBTree.filterPositive(new long[]{-3, 5, 0, 9})));
+                    }
+                }
+                """,
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "java", "-m", "jdk.compiler/com.sun.tools.javac.Main",
+                    "-d", tmp, "-cp", tmp,
+                    str(root / "gvm" / "runtime" / "GvmRuntime.java"),
+                    str(caller_src),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            proc = subprocess.run(
+                ["java", "-cp", tmp, "Caller"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.stdout.strip().splitlines(), ["true", "[5, 9]"])
+
+    def test_pure_java_jc_compiler_builds_and_runs_on_hotspot(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+
+        if shutil.which("java") is None:
+            self.skipTest("java runtime not installed")
+
+        root = Path(__file__).resolve().parent.parent.parent
+        compiler_files = [
+            str(root / "gvm" / "runtime" / "GvmRuntime.java"),
+            str(root / "gvm" / "compiler" / "Bytecode.java"),
+            str(root / "gvm" / "compiler" / "Verifier.java"),
+            str(root / "gvm" / "compiler" / "Parser.java"),
+            str(root / "gvm" / "compiler" / "Codegen.java"),
+            str(root / "gvm" / "compiler" / "JvmClassEmitter.java"),
+            str(root / "gvm" / "compiler" / "JcCompiler.java"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Build the pure-Java .jc compiler + runtime
+            subprocess.run(
+                ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", tmp, *compiler_files],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # 2. Compile RBTree.jc using the pure-Java JcCompiler
+            subprocess.run(
+                ["java", "-cp", tmp, "gvm.compiler.JcCompiler", str(root / "jvm_app" / "RBTree.jc"), "-d", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual((Path(tmp) / "RBTree.class").read_bytes()[:4], b"\xca\xfe\xba\xbe")
+
+            # 3. Compile a regular Java caller & verify RBTree.class + static escape rejection
+            caller_src = Path(tmp) / "JavaCompilerCheck.java"
+            caller_src.write_text(
+                """
+                import gvm.compiler.Bytecode;
+                import gvm.compiler.Codegen;
+                import java.util.Arrays;
+
+                public class JavaCompilerCheck {
+                    public static void main(String[] args) {
+                        System.out.println(RBTree.verifyTree(300));
+                        System.out.println(Arrays.toString(RBTree.filterPositive(new long[]{-1, 7, -4, 12})));
+                        boolean rejectedEscape = false;
+                        try {
+                            Codegen.compile(
+                                "public class Bad { static class Box { long v; Box(long v) { this.v = v; } } "
+                                + "public static void main(String[] a) { Box o = new Box(1); "
+                                + "for (long i = 0; i < 1; i++) { Box in = new Box(2); o = in; } } }"
+                            );
+                        } catch (Bytecode.CompileException ex) {
+                            rejectedEscape = ex.getMessage().contains("lifetime escape violation");
+                        }
+                        System.out.println(rejectedEscape);
+                    }
+                }
+                """,
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", tmp, "-cp", tmp, str(caller_src)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            proc = subprocess.run(
+                ["java", "-cp", tmp, "JavaCompilerCheck"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.stdout.strip().splitlines(), ["true", "[7, 12]", "true"])
 
 
 if __name__ == "__main__":

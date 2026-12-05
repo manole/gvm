@@ -34,7 +34,11 @@ python3 -m gvm.cli gvm/examples/Demo.java --disasm
 python3 -m gvm.cli gvm/examples/RBTree.java --emit /tmp/rbtree.gvm
 python3 -m gvm.cli /tmp/rbtree.gvm --stats
 
-# Run the test suite (18 tests)
+# Run the pure-Java .jc -> .class compiler & real HotSpot JVM interop benchmarks (OpenJDK 22+)
+./jvm_app/run.sh
+./jvm_app/run.sh -Xmx128m
+
+# Run the test suite (20 tests, including pure-Java JcCompiler & HotSpot JVM interop)
 python3 -m unittest discover -s gvm/tests -v
 ```
 
@@ -62,8 +66,12 @@ python3 -m unittest discover -s gvm/tests -v
 | [`bytecode.py`](gvm/bytecode.py) | Opcodes, inline layout engine, `.gvm` binary codec, disassembler |
 | [`verifier.py`](gvm/verifier.py) | Load-time abstract-interpretation bytecode & lifetime verifier |
 | [`vm.py`](gvm/vm.py) | Zero-GC interpreter backed by OS `mmap` Data Stacks |
-| [`java_compiler.py`](gvm/java_compiler.py) | Java-subset lexer, parser, region inference, multi-stack coloring, codegen |
-| [`cli.py`](gvm/cli.py) | CLI for compiling, disassembling, serializing, and executing `.java`/`.gvm` |
+| [`java_compiler.py`](gvm/java_compiler.py) | Python reference Java-subset lexer, parser, region inference, multi-stack coloring, codegen |
+| [`jvm_backend.py`](gvm/jvm_backend.py) | Direct GVM → JVM `.class` binary bytecode emitter (`0xCAFEBABE`, `MemorySegment`) |
+| [`compiler/`](gvm/compiler/JcCompiler.java) | Pure-Java `.jc` → GVM → `.class` compiler (`Parser`, `Codegen`, `Verifier`, `JvmClassEmitter`, `JcCompiler`) |
+| [`runtime/GvmRuntime.java`](gvm/runtime/GvmRuntime.java) | Off-heap `MemorySegment` Data Stack runtime for HotSpot JVM (OpenJDK 22+) |
+| [`jvm_app/`](jvm_app/Main.java) | Real-JVM interop & benchmark app loading zero-GC `RBTree.jc` alongside GC Java (`Main.java`, `GcRBTree.java`, `run.sh`) |
+| [`cli.py`](gvm/cli.py) | CLI for compiling (`.jc`/`.java` → `.gvm`/`.class`), disassembling, and executing |
 | [`examples/Demo.java`](gvm/examples/Demo.java) | `ArrayList` filtering (`r_out`) and inline value-object linked list |
 | [`examples/RBTree.java`](gvm/examples/RBTree.java) | Full zero-GC Red-Black Tree (50 nodes in 2,408 bytes, 0 GC pauses) |
 | [`tests/test_gvm.py`](gvm/tests/test_gvm.py) | End-to-end compiler, verifier, codec, and VM test suite |

@@ -34,6 +34,11 @@ class FrameState:
     open_vecs: tuple[Optional[tuple[int, int]], ...]  # (elem_kind, struct_idx) or None
 
 
+def analyze_function(module: Module, fn: FunctionDef) -> dict[int, FrameState]:
+    """Verify a function and return its abstract FrameState map keyed by pc."""
+    return _verify_function(module, 0, fn)
+
+
 def verify_module(module: Module) -> None:
     if not module.functions:
         raise VerificationError("Module has no functions")
@@ -116,7 +121,7 @@ def _merge_states(fn_name: str, pc: int, a: FrameState, b: FrameState) -> Option
     return None if merged == a else merged
 
 
-def _verify_function(module: Module, fi: int, fn: FunctionDef) -> None:
+def _verify_function(module: Module, fi: int, fn: FunctionDef) -> dict[int, FrameState]:
     if not fn.code:
         raise VerificationError(f"{fn.name}: empty function body")
     if len(fn.local_types) < len(fn.param_types):
@@ -154,6 +159,7 @@ def _verify_function(module: Module, fi: int, fn: FunctionDef) -> None:
                 if merged is not None:
                     states[tgt_pc] = merged
                     worklist.append(tgt_pc)
+    return states
 
 
 def _pop(stack: list[AbstractVal], fn_name: str, pc: int) -> AbstractVal:

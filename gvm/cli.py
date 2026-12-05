@@ -1,21 +1,23 @@
-"""CLI to compile Java-subset programs to GVM bytecode, disassemble, verify, and run."""
+"""CLI to compile zero-GC Java (.jc/.java) to GVM or JVM .class bytecode, disassemble, verify, and run."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import sys
 
 from .bytecode import deserialize_module, disassemble, serialize_module
 from .java_compiler import compile_java
+from .jvm_backend import emit_class_file
 from .vm import GVM
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="GVM: Goose-Model Zero-GC Virtual Machine")
-    parser.add_argument("source", help="Path to a .java source file or .gvm bytecode binary")
+    parser = argparse.ArgumentParser(description="GVM: Goose-Model Zero-GC Virtual Machine & .jc Compiler")
+    parser.add_argument("source", help="Path to a .jc / .java source file or .gvm bytecode binary")
     parser.add_argument("--disasm", action="store_true", help="Print disassembled GVM bytecode")
     parser.add_argument("--emit", metavar="OUT.gvm", help="Write serialized .gvm bytecode to file")
+    parser.add_argument("--emit-class", metavar="OUT_DIR", help="Compile directly to a JVM .class file in OUT_DIR")
+    parser.add_argument("--class-name", metavar="NAME", help="JVM internal class name (default: source filename stem)")
     parser.add_argument("--stats", action="store_true", help="Print zero-GC Data Stack telemetry")
     args = parser.parse_args(argv)
 
@@ -30,6 +32,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.disasm:
         print(disassemble(module))
+
+    if args.emit_class:
+        cls_name = args.class_name or path.stem
+        out_path = emit_class_file(module, cls_name, args.emit_class)
+        print(f"Compiled {path} -> {out_path} ({out_path.stat().st_size} bytes)")
+        return 0
 
     vm = GVM()
     ret, out, stats = vm.run(module)
