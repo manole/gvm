@@ -15,6 +15,7 @@ echo "[1/5] Building GvmRuntime + GvmArena + pure-Java JlessCompiler + GvmScopeO
 java -m jdk.compiler/com.sun.tools.javac.Main \
     -d "$COMPILER_OUT" \
     "$ROOT_DIR/gvm/runtime/GvmManaged.java" \
+    "$ROOT_DIR/gvm/runtime/ZeroGc.java" \
     "$ROOT_DIR/gvm/runtime/GvmRuntime.java" \
     "$ROOT_DIR/gvm/runtime/GvmArena.java" \
     "$ROOT_DIR/gvm/compiler/Bytecode.java" \

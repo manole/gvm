@@ -21,6 +21,7 @@ public final class GvmRuntime {
     public static final int MAX_DATA_STACKS = 253; // 0..31 scratch, 32..251 confined/pooled GvmArena, 252 auto mount, 0xFE static
     public static final int STATIC_STACK_ID = 0xFE;
     private static final int MAX_POOLED_ARENAS = 16;
+    public static final long MAX_RETAINED_POOLED_BYTES = 16L * 1024L * 1024L; // evict oversized spikes on release
     public static final long DEFAULT_STACK_BYTES = 64L * 1024L * 1024L;
     private static final long OFFSET_MASK = 0x00FFFFFFFFFFFFFFL;
     private static final int MAP_HEADER_SIZE = 16;
@@ -169,7 +170,7 @@ public final class GvmRuntime {
         openVecHdr[sid] = -1L;
         openVecLen[sid] = 0L;
         resets++;
-        if (arenaPoolTop < MAX_POOLED_ARENAS) {
+        if (arenaPoolTop < MAX_POOLED_ARENAS && a.capacityBytes() <= MAX_RETAINED_POOLED_BYTES) {
             arenaPool[arenaPoolTop++] = a;
         } else {
             a.closeInternal();
@@ -716,6 +717,11 @@ public final class GvmRuntime {
     // -----------------------------------------------------------------------
     // Diagnostics / Printing
     // -----------------------------------------------------------------------
+
+    public static String formatManaged(GvmArena arena, String className) {
+        String mode = arena.isAutoManaged() ? "auto" : (arena.isPooled() ? "pooled" : "confined");
+        return className + "[offHeap=" + arena.usedBytes() + "B, mode=" + mode + "]";
+    }
 
     public static void printI64(long val, GvmRuntime rt) {
         System.out.println(val);

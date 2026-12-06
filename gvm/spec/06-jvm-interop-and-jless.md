@@ -14,17 +14,19 @@ src/main/jless/com/example/zerogc/*.jless
       2. Monomorphizer.java   -> Concrete specialized structs & generic static methods
       3. Codegen.java         -> Inline layouts, region inference, dynamic multi-stack coloring
       4. Verifier.java        -> Load-time abstract-interpretation lifetime verification
-      5. JvmClassEmitter.java -> Direct binary JVM .class bytecode + GvmManaged & GvmArena bridges
+      5. JvmClassEmitter.java -> Direct binary JVM .class bytecode + GvmManaged, toString(), SourceFile
    │
    ▼  build/classes/com/example/zerogc/*.class (+ optional --emit-stubs IDE .java stubs)
    │
    ▼  javac compiles src/main/java/**/*.java against build/classes/
    │
    ▼  gvm.compiler.GvmScopeOptimizer (JDK 25 java.lang.classfile bytecode pass)
+      - Live-range escape analysis + inter-procedural borrow-safe helper synthesis (`helper$gvm`)
+      - Fails the build on `@ZeroGc` escape violations with exact reason diagnostics
       - Non-escaping local collections -> scalar-replaced to (pooled GvmArena, long handle) + finally release (0 B heap)
       - Escaping collections -> kept on auto-growing Arena.ofAuto() off-heap slabs (zero manual close())
    │
-   ▼  HotSpot OpenJDK 22+/25 runs .java & .jless together using gvm.runtime.{GvmRuntime, GvmArena, GvmManaged}
+   ▼  HotSpot OpenJDK 22+/25 runs .java & .jless together using gvm.runtime.{GvmRuntime, GvmArena, GvmManaged, ZeroGc}
 ```
 
 ### Key Codegen Choices in [`JvmClassEmitter.java`](../compiler/JvmClassEmitter.java)
@@ -40,29 +42,34 @@ src/main/jless/com/example/zerogc/*.jless
 ### Dynamic Virtual Stack Pool ([`GvmRuntime.java`](../runtime/GvmRuntime.java))
 Each thread owns a `ThreadLocal<GvmRuntime>` managing up to **253 Data Stacks** (`stack_id` `0..252`; `0xFE` = shared `'static` string pool):
 * **`S0..S31` (32 transient scratch stacks):** Lazily backed by confined off-heap `MemorySegment`s (`64 MiB` each, OS-paged on demand). First 4 pre-allocated for hot paths; functions opening > 8 concurrent lists automatically scale up to 32 stacks.
-* **`S32..S251` (220 confined / pooled `GvmArena` slots):** Attached dynamically on `GvmArena.open()` or `GvmArena.acquirePooled()`, auto-growing 2× on demand (`64 KiB` initial default). Up to 16 warm pooled arenas are retained per thread for O(1) reuse (`sp = 0`) with **0 B JVM heap allocation** and **0 native `malloc`/`free`**.
+* **`S32..S251` (220 confined / pooled `GvmArena` slots):** Attached dynamically on `GvmArena.open()` or `GvmArena.acquirePooled()`, auto-growing 2× on demand (`64 KiB` initial default). Up to 16 warm pooled arenas (capped at `16 MiB` each via `MAX_RETAINED_POOLED_BYTES` so rare large spikes are immediately returned to the OS) are retained per thread for O(1) reuse (`sp = 0`) with **0 B JVM heap allocation** and **0 native `malloc`/`free`**.
 * **`S252` (ephemeral `Arena.ofAuto()` mount slot):** Temporarily binds an escaping `GvmArena.openAuto()` (`16 KiB` initial, auto-growing 2×) for the duration of a single `.jless` call and unbinds on exit (`try/finally`), so `GvmRuntime` retains **zero strong references** — supporting **unlimited live instances** and **cross-thread handoff** with automatic JVM GC teardown.
 
-### Zero-Boilerplate Automatic Memory Management ([`GvmManaged.java`](../runtime/GvmManaged.java) + [`GvmScopeOptimizer.java`](../compiler/GvmScopeOptimizer.java))
-Regular Java callers write completely idiomatic code — **no `GvmArena.open()`, no `close()`, no capacity guessing, and no `arena` parameter plumbing**:
+### Zero-Boilerplate Automatic Memory Management ([`GvmManaged.java`](../runtime/GvmManaged.java) + [`ZeroGc.java`](../runtime/ZeroGc.java) + [`GvmScopeOptimizer.java`](../compiler/GvmScopeOptimizer.java))
+Regular Java callers write completely idiomatic code — **no `GvmArena.open()`, no `close()`, no `long root`, no capacity guessing, and no `arena` parameter plumbing**:
 
 ```java
-// Local non-escaping usage: GvmScopeOptimizer scalar-replaces `tree` -> pooled arena + finally release (0 B heap!)
-RBTree tree = RBTree.create();
-long root = -1;
-for (long i = 0; i < 50_000; i++) {
-    root = tree.insert(root, key, val);
+// Local non-escaping usage (even across helper calls!): GvmScopeOptimizer verifies @ZeroGc,
+// synthesizes `populateTree$gvm`, and scalar-replaces `tree` -> pooled arena + finally release (0 B heap!)
+@ZeroGc
+static long query(long n, long queryKey) {
+    RBTree tree = RBTree.create();
+    populateTree(tree, n);           // rewritten to populateTree$gvm(GvmArena, long, long)
+    tree.remove(oldKey);             // CLRS RB-delete + free-list slot reuse
+    return tree.lookup(queryKey);
 }
-long v = tree.lookup(root, queryKey);
 
-// Escaping usage (returned across methods, stored in fields/Lists, or handed to another thread):
-// GvmScopeOptimizer leaves it on Arena.ofAuto() — 100% of nodes stay off-heap and GC frees the slab automatically!
+// Self-resizing HashMap (auto-rehashes 2x, backward-shift deletion with zero tombstones):
+HashMap map = HashMap.create();
+map.put(42L, 100L, 250L);
+map.remove(42L);
 ```
 
 | Lifetime of `.jless` Collection in `.java` | What Happens Automatically |
 | :--- | :--- |
-| **Local inside a method / lambda / loop** | `GvmScopeOptimizer` scalar-replaces `RBTree` → `(GvmArena, long handle)`, injects `acquirePooled()` / `reset()` + `finally` `releasePooled()` (**0 B heap, 0 GC, O(1) teardown**) |
-| **Escapes via return / field / collection / thread** | Kept as a lightweight `GvmManaged` wrapper backed by `GvmArena.openAuto()` (`Arena.ofAuto()`) — all nodes off-heap, auto-growing slab, zero manual `close()` |
+| **Local inside a method / lambda / loop / borrow-safe helper** | `GvmScopeOptimizer` scalar-replaces `RBTree` → `(GvmArena, long handle)`, synthesizes `helper$gvm` overloads, and injects `acquirePooled()` / `reset()` + `finally` `releasePooled()` (**0 B heap, 0 GC, O(1) teardown**, including `offHeapBytes()` & `toString()`) |
+| **Escapes inside a `@ZeroGc` method or class** | Build fails loudly with `ZeroGcViolationException` identifying the exact collection and escape reason (e.g., `returned from method (ARETURN)`) |
+| **Escapes in a regular method (return / field / collection / thread)** | Kept as a lightweight `GvmManaged` wrapper backed by `GvmArena.openAuto()` (`Arena.ofAuto()`) — all nodes off-heap, auto-growing slab, zero manual `close()` |
 | **Explicit power-user control** | `try (GvmArena arena = GvmArena.open()) { long h = RBTree.create(arena); ... }` remains available with runtime use-after-close (`IllegalStateException`) and cross-arena (`IllegalArgumentException`) guards |
 
 **Boundary Safety Invariants:**

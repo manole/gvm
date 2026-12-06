@@ -47,7 +47,7 @@ python3 -m unittest discover -s gvm/tests -v
 | :--- | :--- |
 | [`SPEC.md`](SPEC.md) | Formal GVM v0.2 specification (memory model, ISA, verifier rules) |
 | [`compiler/`](compiler/JlessCompiler.java) | Pure-Java `.jless` → GVM → `.class` compiler (`Bytecode`, `Parser`, `Monomorphizer`, `Codegen`, `Verifier`, `JvmClassEmitter`, `JlessCompiler`, `GvmScopeOptimizer`) |
-| [`runtime/`](runtime/GvmRuntime.java) | Off-heap `MemorySegment` Data Stack runtime (`GvmRuntime.java`), auto-growing pooled/auto `GvmArena.java`, and `GvmManaged.java` |
+| [`runtime/`](runtime/GvmRuntime.java) | Off-heap `MemorySegment` Data Stack runtime (`GvmRuntime.java`), auto-growing pooled/auto `GvmArena.java`, `GvmManaged.java`, and `@ZeroGc` (`ZeroGc.java`) |
 | [`../samples/mixed-java-jless/`](../samples/mixed-java-jless/README.md) | Packaged mixed `.java` + `.jless` project (`ArrayList`, `LinkedList`, `HashMap`, `RBTree`, `FastStats`, `App.java`, Gradle/Maven/`build.sh`) |
 | [`bytecode.py`](bytecode.py) | Python reference opcodes, inline layout engine, `.gvm` binary codec, disassembler |
 | [`verifier.py`](verifier.py) | Python reference load-time abstract-interpretation bytecode & lifetime verifier |

@@ -109,6 +109,7 @@ public final class JlessCompiler {
         if (hasManaged) {
             sb.append("    private ").append(simpleName).append("() {}\n");
             sb.append("    public long offHeapBytes() { throw new UnsupportedOperationException(); }\n");
+            sb.append("    @Override public String toString() { throw new UnsupportedOperationException(); }\n");
         }
         for (FunctionDef fn : mod.functions) {
             if (fn.name.equals("main")) {

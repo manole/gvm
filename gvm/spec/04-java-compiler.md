@@ -45,7 +45,8 @@ Zero-GC Java Source (.jless / .java)
    |
    v
 [8. Post-javac Scope Optimization (GvmScopeOptimizer via JDK 25 java.lang.classfile)]
-   |  - Intra-procedural fixed-point escape analysis on regular .java callers
+   |  - Live-range escape analysis + inter-procedural borrow-safe helper synthesis (`helper$gvm`)
+   |  - Enforces `@ZeroGc` strict zero-escape contract at build time
    |  - Non-escaping locals -> scalar-replaced to (pooled GvmArena, long handle) + finally release (0 B heap)
    |  - Escaping collections -> kept on Arena.ofAuto() off-heap (zero manual close())
 ```
@@ -82,7 +83,7 @@ public static long insert(GvmArena arena, ArrayList<RBNode> nodes, long root, lo
     return linkAndFix(nodes, root, idx);
 }
 ```
-In addition to the explicit `public static ... (GvmArena, ...)` methods, `JvmClassEmitter` automatically marks the class with `implements gvm.runtime.GvmManaged` and emits **arena-free factories** (`RBTree.create()`) and **instance methods** (`tree.insert(root, k, v)`, `tree.lookup(root, k)`, `tree.offHeapBytes()`). After `javac` compiles regular `.java` callers, [`GvmScopeOptimizer.java`](../compiler/GvmScopeOptimizer.java) automatically scalar-replaces non-escaping locals onto per-thread pooled zero-GC arenas (`0 B` heap, deterministic `finally` release) and leaves escaping instances on GC-managed `Arena.ofAuto()` off-heap slabs. The explicit bridge continues to validate `arena.enterRuntime()` (throwing `IllegalStateException` if closed) and `arena.validateRef(handle)` (throwing `IllegalArgumentException` on cross-arena mismatch).
+In addition to the explicit `public static ... (GvmArena, ...)` methods, `JvmClassEmitter` automatically marks the class with `implements gvm.runtime.GvmManaged`, emits `SourceFile` (`*.jless`) debug attributes, and generates **arena-free factories** (`RBTree.create()`, `HashMap.create()`) and **instance methods** (`tree.insert(k, v)`, `tree.lookup(k)`, `tree.remove(k)`, `tree.size()`, `tree.offHeapBytes()`, `tree.toString()`). After `javac` compiles regular `.java` callers, [`GvmScopeOptimizer.java`](../compiler/GvmScopeOptimizer.java) performs live-range escape analysis and **inter-procedural borrow-safe helper rewriting** (`helper$gvm`), enforces `@ZeroGc` contracts (failing the build on unexpected escapes), scalar-replaces non-escaping locals onto per-thread pooled zero-GC arenas (`0 B` heap, 16 MiB retention cap, deterministic `finally` release), and leaves escaping instances on GC-managed `Arena.ofAuto()` off-heap slabs. The explicit bridge continues to validate `arena.enterRuntime()` (throwing `IllegalStateException` if closed) and `arena.validateRef(handle)` (throwing `IllegalArgumentException` on cross-arena mismatch).
 
 ### 2.3 Caller-Owned Return Regions (`r_out`) & Auto-Copy Struct Returns
 * Returning a newly allocated `ArrayList` or value object allocates directly onto caller's `<r_out>` with zero copies.

@@ -7,6 +7,7 @@ import com.example.zerogc.LinkedList;
 import com.example.zerogc.RBTree;
 import gvm.runtime.GvmArena;
 import gvm.runtime.GvmRuntime;
+import gvm.runtime.ZeroGc;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
@@ -250,34 +251,54 @@ public class App {
     }
 
     // Helper returning an escaping .jless RBTree (auto-managed off-heap via Arena.ofAuto())
-    private static RBTree buildEscapingTree(long n, long[] outRoot) {
+    private static RBTree buildEscapingTree(long n) {
         RBTree tree = RBTree.create(); // escapes via return -> kept Arena.ofAuto()
-        long root = -1;
-        for (long i = 0; i < n; i++) {
-            long k = (i * 2654435761L) % 1000000007L;
-            root = tree.insert(root, k, k * 3L + 7L);
-        }
-        outRoot[0] = root;
+        populateTree(tree, n);
         return tree;
     }
 
-    // Helper using local non-escaping RBTree + HashMap (auto-optimized to pooled zero-GC arenas!)
-    private static long runAutoScopedLocalDemo(long n) {
-        RBTree tree = RBTree.create();
-        HashMap map = HashMap.create(2_048);
-        long root = -1;
+    // Borrow-safe helper (inter-procedurally rewritten to `populateTree$gvm` for zero-GC callers!)
+    private static void populateTree(RBTree tree, long n) {
         for (long i = 0; i < n; i++) {
             long k = (i * 2654435761L) % 1000000007L;
-            root = tree.insert(root, k, k * 3L + 7L);
+            tree.insert(k, k * 3L + 7L);
+        }
+    }
+
+    // @ZeroGc enforces at build time that NO collection here escapes (0 B JVM heap guaranteed!)
+    @ZeroGc
+    private static long runAutoScopedLocalDemo(long n) {
+        RBTree tree = RBTree.create();  // NO open(), NO close(), NO long root!
+        HashMap map = HashMap.create(); // NO upfront capacity — auto-rehashes 2x!
+        populateTree(tree, n);          // Inter-procedural borrow-safe helper -> 0 B heap!
+
+        // Exercise RB-Tree delete + free-list slot recycling
+        long delKey = (10L * 2654435761L) % 1000000007L;
+        if (!tree.remove(delKey) || tree.lookup(delKey) != -1 || tree.size() != n - 1 || !tree.verify()) {
+            throw new AssertionError("RBTree remove/verify failed!");
+        }
+        long bytesAfterRemove = tree.offHeapBytes();
+        tree.insert(delKey, delKey * 3L + 7L); // reuses freed slot from free-list!
+        if (tree.offHeapBytes() != bytesAfterRemove || tree.size() != n || !tree.verify()) {
+            throw new AssertionError("RBTree free-list slot reuse failed!");
+        }
+
+        // Exercise auto-rehashing HashMap + zero-tombstone backward-shift deletion
+        for (long i = 0; i < 200; i++) {
+            map.put(i, i * 2L, i * 3L);
         }
         map.put(42L, 100L, 250L);
         long sum42 = map.getSum(42L);
-        map.remove(42L);
+        for (long i = 0; i < 200; i++) {
+            if (!map.remove(i)) {
+                throw new AssertionError("HashMap backward-shift remove failed at " + i);
+            }
+        }
         long probeKey = (500L * 2654435761L) % 1000000007L;
-        if (!tree.verify(root) || map.size() != 0 || tree.offHeapBytes() == 0) {
+        if (map.size() != 0 || map.capacity() <= 16 || tree.offHeapBytes() == 0) {
             throw new AssertionError("Auto-scoped local verification failed!");
         }
-        return tree.lookup(root, probeKey) + sum42;
+        return tree.lookup(probeKey) + sum42;
     }
 
     public static void main(String[] args) {
@@ -305,23 +326,22 @@ public class App {
             throw new AssertionError("Generic sanity check failed!");
         }
 
-        // 1b. Automatic Memory Management (NO GvmArena.open(), NO close(), NO arena parameter!)
+        // 1b. Automatic Memory Management (@ZeroGc + inter-procedural helper + free-list + auto-rehash!)
         long localAutoRes = runAutoScopedLocalDemo(1_000);
         long expectedProbe = ((500L * 2654435761L) % 1000000007L) * 3L + 7L;
         if (localAutoRes != expectedProbe + 350L) {
             throw new AssertionError("Auto-scoped local demo mismatch: " + localAutoRes);
         }
-        System.out.println("Auto-scoped local RBTree+Map: OK (0 B boilerplate, compiler-injected pooled arena)");
+        System.out.println("Auto-scoped @ZeroGc demo    : OK (inter-procedural helper, free-list, auto-rehash)");
 
         // 1c. Escaping Arena.ofAuto() collections (returned across methods + 300 live instances > 220 slots!)
-        long[] escRoot = new long[1];
-        RBTree escapedObj = buildEscapingTree(1_000, escRoot); // auto-grows from 16 KiB off-heap!
-        boolean escValid = escapedObj.verify(escRoot[0]);
-        long escFound = escapedObj.lookup(escRoot[0], (500L * 2654435761L) % 1000000007L);
+        RBTree escapedObj = buildEscapingTree(1_000); // auto-grows from 16 KiB off-heap!
+        boolean escValid = escapedObj.verify();
+        long escFound = escapedObj.lookup((500L * 2654435761L) % 1000000007L);
 
         java.util.ArrayList<HashMap> manyMaps = new java.util.ArrayList<>();
         for (int i = 0; i < 300; i++) {
-            HashMap m = HashMap.create(16);
+            HashMap m = HashMap.create();
             m.put(i, i * 10L, i * 20L);
             manyMaps.add(m);
         }
@@ -330,8 +350,7 @@ public class App {
             manySum += manyMaps.get(i).getSum(i);
         }
         long expectedManySum = 30L * (299L * 300L / 2L);
-        System.out.println("Escaping Arena.ofAuto() tree: valid=" + escValid + ", lookup=" + escFound
-                + ", offHeap=" + escapedObj.offHeapBytes() + "B");
+        System.out.println("Escaping Arena.ofAuto() tree: " + escapedObj + ", valid=" + escValid + ", lookup=" + escFound);
         System.out.println("300 live auto HashMaps      : sum=" + manySum + " (unlimited off-heap instances)");
         if (!escValid || escFound != expectedProbe || manySum != expectedManySum) {
             throw new AssertionError("Escaping Arena.ofAuto() check failed!");
@@ -342,16 +361,15 @@ public class App {
         try (GvmArena treeArena = GvmArena.open();
              GvmArena mapArena = GvmArena.open()) {
             escapedTree = RBTree.create(treeArena);
-            long root = -1;
             for (long i = 0; i < 1_000; i++) {
                 long k = (i * 2654435761L) % 1000000007L;
-                root = RBTree.insert(treeArena, escapedTree, root, k, k * 3L + 7L);
+                RBTree.insert(treeArena, escapedTree, k, k * 3L + 7L);
             }
-            boolean arenaTreeOk = RBTree.verify(treeArena, escapedTree, root);
+            boolean arenaTreeOk = RBTree.verify(treeArena, escapedTree);
             long probeKey = (500L * 2654435761L) % 1000000007L;
-            long foundVal = RBTree.lookup(treeArena, escapedTree, root, probeKey);
+            long foundVal = RBTree.lookup(treeArena, escapedTree, probeKey);
 
-            long mapHandle = HashMap.create(mapArena, 2_048);
+            long mapHandle = HashMap.create(mapArena);
             HashMap.put(mapArena, mapHandle, 42L, 100L, 250L);
             long sum42 = HashMap.getSum(mapArena, mapHandle, 42L);
             HashMap.remove(mapArena, mapHandle, 42L);
@@ -360,7 +378,7 @@ public class App {
             // Cross-arena handle mismatch must throw IllegalArgumentException
             boolean rejectedCrossArena = false;
             try {
-                RBTree.lookup(mapArena, escapedTree, root, probeKey);
+                RBTree.lookup(mapArena, escapedTree, probeKey);
             } catch (IllegalArgumentException ex) {
                 rejectedCrossArena = true;
             }
@@ -379,7 +397,7 @@ public class App {
         closedArena.close();
         boolean rejectedUseAfterClose = false;
         try {
-            RBTree.lookup(closedArena, hClosed, 0, 1);
+            RBTree.lookup(closedArena, hClosed, 1);
         } catch (IllegalStateException ex) {
             rejectedUseAfterClose = true;
         }
@@ -436,21 +454,20 @@ public class App {
                                 + javaTreeMapBench(pipeRb, pipeRb))
         );
 
-        // 6. Auto-Scoped Stateful RBTree (ZERO GvmArena.open(), ZERO close() — compiler-injected pooled arena!)
+        // 6. Auto-Scoped Stateful RBTree (ZERO open(), ZERO close(), ZERO long root!)
         long arenaN = 50_000;
         printSuite(
-                "6. Auto-Scoped Stateful RBTree (50k Java->.jless inserts + 50k lookups | NO open/close!)",
+                "6. Auto-Scoped Stateful RBTree (50k Java->.jless inserts + 50k lookups | NO open/root!)",
                 measure("Auto-Scoped RBTree (ZeroGC)", 4, 10, true, () -> {
                     RBTree tree = RBTree.create();
-                    long root = -1;
                     for (long i = 0; i < arenaN; i++) {
                         long k = (i * 2654435761L) % 1000000007L;
-                        root = tree.insert(root, k, k * 3L + 7L);
+                        tree.insert(k, k * 3L + 7L);
                     }
                     long checksum = 0;
                     for (long j = 0; j < arenaN; j++) {
                         long q = (j * 2654435761L) % 1000000007L;
-                        long v = tree.lookup(root, q);
+                        long v = tree.lookup(q);
                         if (v >= 0) checksum += v;
                     }
                     return checksum;

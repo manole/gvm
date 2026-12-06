@@ -3,7 +3,10 @@ package com.example.zerogc;
 import java.util.ArrayList;
 
 // Packaged zero-GC Red-Black Tree in .jless (com.example.zerogc.RBTree).
-// Lives in off-heap MemorySegment Data Stacks with 0 JVM heap allocations and O(1) RESET teardown.
+// Self-contained off-heap arena:
+// - Slot 0 stores header metadata: left = root (-1 when empty), val = size, right = freeHead (-1 when empty)
+// - Full insert, lookup, remove (with CLRS RB-delete fixup + O(1) free-list slot recycling), size, and verify
+// - Regular Java API requires NO `long root`, NO `GvmArena.open()`, and NO `close()`!
 
 public class RBTree {
     static class RBNode {
@@ -146,12 +149,12 @@ public class RBTree {
         return fixInsert(nodes, root, z);
     }
 
-    static long searchVal(ArrayList<RBNode> nodes, long root, long key) {
+    static long findNode(ArrayList<RBNode> nodes, long root, long key) {
         long cur = root;
         while (cur >= 0) {
             long ck = nodes.get(cur).key;
             if (key == ck) {
-                return nodes.get(cur).val;
+                return cur;
             }
             if (key < ck) {
                 cur = nodes.get(cur).left;
@@ -160,6 +163,113 @@ public class RBTree {
             }
         }
         return -1;
+    }
+
+    static long searchVal(ArrayList<RBNode> nodes, long root, long key) {
+        long idx = findNode(nodes, root, key);
+        if (idx < 0) {
+            return -1;
+        }
+        return nodes.get(idx).val;
+    }
+
+    static long treeMin(ArrayList<RBNode> nodes, long x) {
+        while (nodes.get(x).left >= 0) {
+            x = nodes.get(x).left;
+        }
+        return x;
+    }
+
+    static long transplant(ArrayList<RBNode> nodes, long root, long u, long v) {
+        long up = nodes.get(u).parent;
+        if (up < 0) {
+            root = v;
+        } else if (u == nodes.get(up).left) {
+            nodes.get(up).left = v;
+        } else {
+            nodes.get(up).right = v;
+        }
+        if (v >= 0) {
+            nodes.get(v).parent = up;
+        }
+        return root;
+    }
+
+    static long fixDelete(ArrayList<RBNode> nodes, long root, long x, long xParent) {
+        while (x != root && !isRed(nodes, x)) {
+            if (xParent < 0) {
+                break;
+            }
+            if (x == nodes.get(xParent).left) {
+                long w = nodes.get(xParent).right;
+                if (isRed(nodes, w)) {
+                    nodes.get(w).color = 0;
+                    nodes.get(xParent).color = 1;
+                    root = rotateLeft(nodes, root, xParent);
+                    w = nodes.get(xParent).right;
+                }
+                if (w < 0) {
+                    x = xParent;
+                    xParent = nodes.get(x).parent;
+                } else if (!isRed(nodes, nodes.get(w).left) && !isRed(nodes, nodes.get(w).right)) {
+                    nodes.get(w).color = 1;
+                    x = xParent;
+                    xParent = nodes.get(x).parent;
+                } else {
+                    if (!isRed(nodes, nodes.get(w).right)) {
+                        if (nodes.get(w).left >= 0) {
+                            nodes.get(nodes.get(w).left).color = 0;
+                        }
+                        nodes.get(w).color = 1;
+                        root = rotateRight(nodes, root, w);
+                        w = nodes.get(xParent).right;
+                    }
+                    nodes.get(w).color = nodes.get(xParent).color;
+                    nodes.get(xParent).color = 0;
+                    if (nodes.get(w).right >= 0) {
+                        nodes.get(nodes.get(w).right).color = 0;
+                    }
+                    root = rotateLeft(nodes, root, xParent);
+                    x = root;
+                }
+            } else {
+                long w = nodes.get(xParent).left;
+                if (isRed(nodes, w)) {
+                    nodes.get(w).color = 0;
+                    nodes.get(xParent).color = 1;
+                    root = rotateRight(nodes, root, xParent);
+                    w = nodes.get(xParent).left;
+                }
+                if (w < 0) {
+                    x = xParent;
+                    xParent = nodes.get(x).parent;
+                } else if (!isRed(nodes, nodes.get(w).right) && !isRed(nodes, nodes.get(w).left)) {
+                    nodes.get(w).color = 1;
+                    x = xParent;
+                    xParent = nodes.get(x).parent;
+                } else {
+                    if (!isRed(nodes, nodes.get(w).left)) {
+                        if (nodes.get(w).right >= 0) {
+                            nodes.get(nodes.get(w).right).color = 0;
+                        }
+                        nodes.get(w).color = 1;
+                        root = rotateLeft(nodes, root, w);
+                        w = nodes.get(xParent).left;
+                    }
+                    nodes.get(w).color = nodes.get(xParent).color;
+                    nodes.get(xParent).color = 0;
+                    if (nodes.get(w).left >= 0) {
+                        nodes.get(nodes.get(w).left).color = 0;
+                    }
+                    root = rotateRight(nodes, root, xParent);
+                    x = root;
+                }
+            }
+        }
+        if (x >= 0) {
+            nodes.get(x).color = 0;
+        }
+        return root;
     }
 
     static VerifyResult verifyRB(ArrayList<RBNode> nodes, long idx, long minKey, long maxKey) {
@@ -191,30 +301,125 @@ public class RBTree {
         return new VerifyResult(leftRes.blackHeight, true);
     }
 
-    // --- First-class long-lived GvmArena API (stateful across calls from regular Java) ---
+    // --- Self-contained GvmManaged / GvmArena API (slot 0 = header: left=root, val=size, right=freeHead) ---
 
     public static ArrayList<RBNode> create(GvmArena arena) {
         ArrayList<RBNode> nodes = new ArrayList<>(arena);
+        // Header slot 0: key=0, val=size(0), color=0, left=root(-1), right=freeHead(-1), parent=-1
+        nodes.add(new RBNode(0, 0, 0, -1, -1, -1));
         return nodes;
     }
 
-    public static long insert(GvmArena arena, ArrayList<RBNode> nodes, long root, long key, long val) {
-        long idx = nodes.size();
-        nodes.add(new RBNode(key, val, 1, -1, -1, -1));
-        return linkAndFix(nodes, root, idx);
-    }
-
-    public static long lookup(GvmArena arena, ArrayList<RBNode> nodes, long root, long key) {
-        return searchVal(nodes, root, key);
-    }
-
-    public static boolean verify(GvmArena arena, ArrayList<RBNode> nodes, long root) {
-        if (root < 0) {
-            return true;
+    public static void insert(GvmArena arena, ArrayList<RBNode> nodes, long key, long val) {
+        long root = nodes.get(0).left;
+        long y = -1;
+        long x = root;
+        while (x >= 0) {
+            y = x;
+            long ck = nodes.get(x).key;
+            if (key < ck) {
+                x = nodes.get(x).left;
+            } else if (key > ck) {
+                x = nodes.get(x).right;
+            } else {
+                nodes.get(x).val = val;
+                return;
+            }
         }
-        VerifyResult vr = verifyRB(nodes, root, -1, 1000000008L);
+
+        // Reuse freed slot from free-list before appending to arena
+        long z = nodes.get(0).right;
+        if (z >= 0) {
+            nodes.get(0).right = nodes.get(z).right;
+            nodes.get(z).key = key;
+            nodes.get(z).val = val;
+            nodes.get(z).color = 1;
+            nodes.get(z).left = -1;
+            nodes.get(z).right = -1;
+            nodes.get(z).parent = y;
+        } else {
+            z = nodes.size();
+            nodes.add(new RBNode(key, val, 1, -1, -1, y));
+        }
+
+        if (y < 0) {
+            root = z;
+        } else if (key < nodes.get(y).key) {
+            nodes.get(y).left = z;
+        } else {
+            nodes.get(y).right = z;
+        }
+        nodes.get(0).left = fixInsert(nodes, root, z);
+        nodes.get(0).val = nodes.get(0).val + 1;
+    }
+
+    public static long lookup(GvmArena arena, ArrayList<RBNode> nodes, long key) {
+        return searchVal(nodes, nodes.get(0).left, key);
+    }
+
+    public static boolean remove(GvmArena arena, ArrayList<RBNode> nodes, long key) {
+        long root = nodes.get(0).left;
+        long z = findNode(nodes, root, key);
+        if (z < 0) {
+            return false;
+        }
+        long y = z;
+        long yOrigColor = nodes.get(y).color;
+        long x = -1;
+        long xParent = -1;
+
+        if (nodes.get(z).left < 0) {
+            x = nodes.get(z).right;
+            xParent = nodes.get(z).parent;
+            root = transplant(nodes, root, z, x);
+        } else if (nodes.get(z).right < 0) {
+            x = nodes.get(z).left;
+            xParent = nodes.get(z).parent;
+            root = transplant(nodes, root, z, x);
+        } else {
+            y = treeMin(nodes, nodes.get(z).right);
+            yOrigColor = nodes.get(y).color;
+            x = nodes.get(y).right;
+            if (nodes.get(y).parent == z) {
+                xParent = y;
+            } else {
+                xParent = nodes.get(y).parent;
+                root = transplant(nodes, root, y, x);
+                nodes.get(y).right = nodes.get(z).right;
+                nodes.get(nodes.get(y).right).parent = y;
+            }
+            root = transplant(nodes, root, z, y);
+            nodes.get(y).left = nodes.get(z).left;
+            nodes.get(nodes.get(y).left).parent = y;
+            nodes.get(y).color = nodes.get(z).color;
+        }
+
+        if (yOrigColor == 0) {
+            root = fixDelete(nodes, root, x, xParent);
+        }
+
+        // Push deleted node slot onto free-list for O(1) reuse by future insert() calls
+        nodes.get(z).right = nodes.get(0).right;
+        nodes.get(0).right = z;
+        nodes.get(0).left = root;
+        nodes.get(0).val = nodes.get(0).val - 1;
+        return true;
+    }
+
+    public static long size(GvmArena arena, ArrayList<RBNode> nodes) {
+        return nodes.get(0).val;
+    }
+
+    public static boolean verify(GvmArena arena, ArrayList<RBNode> nodes) {
+        long root = nodes.get(0).left;
+        if (root < 0) {
+            return nodes.get(0).val == 0;
+        }
+        VerifyResult vr = verifyRB(nodes, root, -9000000000000000000L, 9000000000000000000L);
         return nodes.get(root).color == 0 && vr.valid;
     }
+
+    // --- Pure .jless Self-Contained Benchmarks ---
 
     public static boolean verifyTree(long n) {
         ArrayList<RBNode> nodes = new ArrayList<>();

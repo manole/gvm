@@ -5,6 +5,11 @@ import java.util.ArrayList;
 // User-defined zero-GC generic open-addressed HashMap<K, V> built on MapSlot<K, V>.
 // MapSlot<Long, Point> compiles to a flat 32-byte inline struct: [state:8][key:8][Point.x:8][Point.y:8]
 // with zero heap pointers, zero boxing, and O(1) RESET teardown.
+//
+// Self-managing stateful API (`HashMap.create()`):
+// - No upfront capacity guessing! Starts at 16 slots and auto-rehashes 2x at 70% load factor.
+// - Backward-shift deletion (Knuth Algorithm R) reclaims deleted slots immediately with ZERO tombstones!
+// - Header slot 0 stores: state = baseIdx, key = cap, value.x = count, value.y = rehashCount.
 
 public class HashMap {
     static class Point {
@@ -18,7 +23,7 @@ public class HashMap {
     }
 
     static class MapSlot<K, V> {
-        long state; // 0 = EMPTY, 1 = OCCUPIED, 2 = TOMBSTONE
+        long state; // 0 = EMPTY, 1 = OCCUPIED, 2 = TOMBSTONE (used by legacy fixed-table helpers)
         K key;
         V value;
 
@@ -107,36 +112,149 @@ public class HashMap {
         return count;
     }
 
-    // --- First-class long-lived GvmArena API (stateful across calls from regular Java) ---
+    // Internal helper for inserting into a sub-range [base .. base + cap - 1] (zero-tombstone table)
+    // Returns 1 if a new key was inserted, 0 if an existing key was updated.
+    static long putInRange(ArrayList<MapSlot<Long, Point>> table, long base, long cap, long key, long x, long y) {
+        long idx = hashSlot(key, cap);
+        for (long probe = 0; probe < cap; probe++) {
+            long pos = base + idx;
+            long st = table.get(pos).state;
+            if (st == 0) {
+                table.get(pos).state = 1;
+                table.get(pos).key = key;
+                table.get(pos).value.x = x;
+                table.get(pos).value.y = y;
+                return 1;
+            }
+            if (table.get(pos).key == key) {
+                table.get(pos).value.x = x;
+                table.get(pos).value.y = y;
+                return 0;
+            }
+            idx = idx + 1;
+            if (idx >= cap) {
+                idx = 0;
+            }
+        }
+        return 0;
+    }
 
-    public static ArrayList<MapSlot<Long, Point>> create(GvmArena arena, long capacity) {
+    static long findInRange(ArrayList<MapSlot<Long, Point>> table, long base, long cap, long key) {
+        long idx = hashSlot(key, cap);
+        for (long probe = 0; probe < cap; probe++) {
+            long pos = base + idx;
+            long st = table.get(pos).state;
+            if (st == 0) {
+                return -1;
+            }
+            if (table.get(pos).key == key) {
+                return idx;
+            }
+            idx = idx + 1;
+            if (idx >= cap) {
+                idx = 0;
+            }
+        }
+        return -1;
+    }
+
+    // --- Self-managing GvmManaged / GvmArena API (no capacity guessing, auto-rehash, zero tombstones) ---
+
+    public static ArrayList<MapSlot<Long, Point>> create(GvmArena arena) {
         ArrayList<MapSlot<Long, Point>> table = new ArrayList<>(arena);
-        for (long i = 0; i < capacity; i++) {
+        long initCap = 16;
+        // Header slot 0: state = baseIdx (1), key = cap (16), value = Point(count=0, rehashes=0)
+        table.add(new MapSlot<>(1, initCap, new Point(0, 0)));
+        for (long i = 0; i < initCap; i++) {
             table.add(new MapSlot<>(0, 0, new Point(0, 0)));
         }
         return table;
     }
 
     public static void put(GvmArena arena, ArrayList<MapSlot<Long, Point>> table, long key, long x, long y) {
-        putEntry(table, table.size(), key, new Point(x, y));
+        long base = table.get(0).state;
+        long cap = table.get(0).key;
+        long count = table.get(0).value.x;
+
+        // Auto-rehash 2x when load factor would exceed 70%
+        if ((count + 1) * 10 >= cap * 7) {
+            long newBase = table.size();
+            long newCap = cap * 2;
+            for (long i = 0; i < newCap; i++) {
+                table.add(new MapSlot<>(0, 0, new Point(0, 0)));
+            }
+            for (long i = 0; i < cap; i++) {
+                long oldPos = base + i;
+                if (table.get(oldPos).state == 1) {
+                    putInRange(table, newBase, newCap,
+                            table.get(oldPos).key,
+                            table.get(oldPos).value.x,
+                            table.get(oldPos).value.y);
+                }
+            }
+            table.get(0).state = newBase;
+            table.get(0).key = newCap;
+            table.get(0).value.y = table.get(0).value.y + 1;
+            base = newBase;
+            cap = newCap;
+        }
+
+        long added = putInRange(table, base, cap, key, x, y);
+        table.get(0).value.x = count + added;
     }
 
     public static long getSum(GvmArena arena, ArrayList<MapSlot<Long, Point>> table, long key) {
-        long slot = findSlot(table, table.size(), key);
+        long base = table.get(0).state;
+        long cap = table.get(0).key;
+        long slot = findInRange(table, base, cap, key);
         if (slot < 0) {
             return -1;
         }
-        Point p = table.get(slot).value;
+        Point p = table.get(base + slot).value;
         return p.x + p.y;
     }
 
-    public static void remove(GvmArena arena, ArrayList<MapSlot<Long, Point>> table, long key) {
-        removeEntry(table, table.size(), key);
+    // Backward-shift deletion (Knuth Algorithm R): immediately reclaims slot with ZERO tombstones!
+    public static boolean remove(GvmArena arena, ArrayList<MapSlot<Long, Point>> table, long key) {
+        long base = table.get(0).state;
+        long cap = table.get(0).key;
+        long hole = findInRange(table, base, cap, key);
+        if (hole < 0) {
+            return false;
+        }
+        long cur = hole + 1;
+        if (cur >= cap) {
+            cur = 0;
+        }
+        while (table.get(base + cur).state == 1) {
+            long home = hashSlot(table.get(base + cur).key, cap);
+            long distHole = (hole - home + cap) % cap;
+            long distCur = (cur - home + cap) % cap;
+            if (distHole < distCur) {
+                table.get(base + hole).key = table.get(base + cur).key;
+                table.get(base + hole).value.x = table.get(base + cur).value.x;
+                table.get(base + hole).value.y = table.get(base + cur).value.y;
+                hole = cur;
+            }
+            cur = cur + 1;
+            if (cur >= cap) {
+                cur = 0;
+            }
+        }
+        table.get(base + hole).state = 0;
+        table.get(0).value.x = table.get(0).value.x - 1;
+        return true;
     }
 
     public static long size(GvmArena arena, ArrayList<MapSlot<Long, Point>> table) {
-        return countOccupied(table);
+        return table.get(0).value.x;
     }
+
+    public static long capacity(GvmArena arena, ArrayList<MapSlot<Long, Point>> table) {
+        return table.get(0).key;
+    }
+
+    // --- Pure .jless Self-Contained Benchmarks ---
 
     public static long testGenericLongMap() {
         long cap = 32;

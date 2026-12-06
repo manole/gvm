@@ -386,6 +386,8 @@ public final class JvmClassEmitter {
         int superCls = cp.cls("java/lang/Object");
         int managedIface = hasManagedObjectApi ? cp.cls(MANAGED_INTERNAL) : 0;
         int codeAttrName = cp.utf8("Code");
+        int sourceFileAttrName = cp.utf8("SourceFile");
+        int sourceFileName = cp.utf8(simpleName + ".jless");
         int strFieldName = module.stringPool.isEmpty() ? 0 : cp.utf8("_gvm$strings");
         int strFieldDesc = module.stringPool.isEmpty() ? 0 : cp.utf8("[J");
         int arenaFieldName = hasManagedObjectApi ? cp.utf8("_gvm$arena") : 0;
@@ -462,7 +464,10 @@ public final class JvmClassEmitter {
                 out.writeShort(0); // code attributes_count
             }
 
-            out.writeShort(0); // class attributes_count
+            out.writeShort(1); // class attributes_count: SourceFile
+            out.writeShort(sourceFileAttrName);
+            out.writeInt(2);
+            out.writeShort(sourceFileName);
             return baos.toByteArray();
         } catch (IOException e) {
             throw new RuntimeException(e);
@@ -490,6 +495,16 @@ public final class JvmClassEmitter {
         bytes.invokevirtual(ARENA_INTERNAL, "usedBytes", "()J");
         bytes.u1(OP_LRETURN);
         methods.add(new MethodRec(ACC_PUBLIC, "offHeapBytes", "()J", bytes.toBytes(), 4, 1));
+
+        // public String toString()
+        CodeBuf ts = new CodeBuf(cp);
+        ts.varOp(OP_ALOAD, 0);
+        ts.getfield(className, "_gvm$arena", ARENA_DESC);
+        ts.u1(OP_LDC_W);
+        ts.u2(cp.string(simpleName));
+        ts.invokestatic(RT_INTERNAL, "formatManaged", "(" + ARENA_DESC + "Ljava/lang/String;)Ljava/lang/String;");
+        ts.u1(OP_ARETURN);
+        methods.add(new MethodRec(ACC_PUBLIC, "toString", "()Ljava/lang/String;", ts.toBytes(), 4, 1));
     }
 
     private void emitClinit() {

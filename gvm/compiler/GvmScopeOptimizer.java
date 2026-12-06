@@ -2,6 +2,8 @@ package gvm.compiler;
 
 import java.io.IOException;
 import java.lang.classfile.*;
+import java.lang.classfile.attribute.RuntimeInvisibleAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeVisibleAnnotationsAttribute;
 import java.lang.classfile.instruction.*;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
@@ -12,62 +14,143 @@ import java.util.*;
 import java.util.stream.Stream;
 
 /**
- * Automatic Escape Analysis & Zero-GC Scope Injector for regular Java (.class) callers of
- * `.jless` {@code GvmManaged} data structures, built directly on JDK 25's {@code java.lang.classfile} API.
+ * Automatic Escape Analysis, Inter-Procedural Helper Rewriter & Zero-GC Scope Injector for
+ * regular Java (.class) callers of `.jless` {@code GvmManaged} data structures, built directly
+ * on JDK 25's {@code java.lang.classfile} API.
  *
- * For every local allocation of a `.jless` managed class (e.g. {@code RBTree t = RBTree.create();}):
- * - Runs intra-procedural fixed-point abstract operand-stack escape analysis.
- * - If {@code t} NEVER escapes the method (no field/array store, return, throw, lambda capture,
- *   or pass to an unknown method):
- *     1. Scalar-replaces the wrapper object into a local {@code (GvmArena, long handle)} pair.
- *     2. Injects automatic O(1) pooled arena acquire/reset + release on every normal & exceptional exit.
- *     3. Rewrites {@code t.op(...)} -> {@code RBTree.op($arena, $handle, ...)}.
- *     Result: 0 B JVM heap allocation, 0 GC pauses, deterministic O(1) teardown, zero boilerplate.
- * - If {@code t} DOES escape (e.g. returned to caller, stored in a field or List, passed to another thread):
- *     Leaves the allocation untouched so it uses {@code GvmArena.openAuto()} ({@code Arena.ofAuto()}),
- *     keeping 100% of elements off-heap while the JVM GC automatically frees the arena when unreachable.
+ * Capabilities:
+ * 1. Intra-procedural scalar replacement + pooled arena injection:
+ *    Non-escaping local collections (`RBTree t = RBTree.create();`) are scalar-replaced into
+ *    `(GvmArena, long handle)` with O(1) pooled acquire/reset + `finally` release (0 B JVM heap).
+ * 2. Inter-procedural borrow-safe helper rewriting:
+ *    Static helper methods taking `GvmManaged` parameters (e.g. `populate(RBTree, long)`) that do
+ *    not let the parameter escape receive a synthesized `populate$gvm(GvmArena, long, long)` overload,
+ *    keeping callers at 0 B heap even across arbitrary helper call chains.
+ * 3. `@ZeroGc` strict enforcement:
+ *    Any method or class annotated with {@code @gvm.runtime.ZeroGc} fails optimization with a
+ *    {@link ZeroGcViolationException} if any `GvmManaged` allocation escapes instead of being pooled.
+ * 4. Transparent `Arena.ofAuto()` fallback for non-`@ZeroGc` escaping collections, plus zero-escape
+ *    rewriting for `offHeapBytes()` and `toString()`.
  */
 public final class GvmScopeOptimizer {
     private static final String MANAGED_INTERNAL = "gvm/runtime/GvmManaged";
+    private static final String ZERO_GC_ANN_DESC = "Lgvm/runtime/ZeroGc;";
     private static final ClassDesc CD_ARENA = ClassDesc.of("gvm.runtime.GvmArena");
+    private static final ClassDesc CD_RUNTIME = ClassDesc.of("gvm.runtime.GvmRuntime");
     private static final MethodTypeDesc MTD_ACQUIRE_POOLED = MethodTypeDesc.of(CD_ARENA);
     private static final MethodTypeDesc MTD_RELEASE_POOLED = MethodTypeDesc.of(ConstantDescs.CD_void, CD_ARENA);
     private static final MethodTypeDesc MTD_RESET = MethodTypeDesc.of(ConstantDescs.CD_void);
     private static final MethodTypeDesc MTD_USED_BYTES = MethodTypeDesc.of(ConstantDescs.CD_long);
+    private static final MethodTypeDesc MTD_FORMAT_MANAGED =
+            MethodTypeDesc.of(ConstantDescs.CD_String, CD_ARENA, ConstantDescs.CD_String);
 
     private static final int TAG_OTHER = -1;
 
+    public static final class ZeroGcViolationException extends RuntimeException {
+        public ZeroGcViolationException(String message) {
+            super(message);
+        }
+    }
+
+    private enum OpKind { STATIC_BRIDGE, OFF_HEAP_BYTES, TO_STRING }
+
+    private record InstanceOp(OpKind kind, MethodTypeDesc staticMtd) {}
+
     private record ManagedClassInfo(
             String internalName,
-            Map<String, MethodTypeDesc> factories,      // "name+desc" -> static arena factory MTD
-            Map<String, MethodTypeDesc> instanceOps     // "name+desc" -> static arena op MTD (or null for offHeapBytes)
+            Map<String, MethodTypeDesc> factories,
+            Map<String, InstanceOp> instanceOps
     ) {}
 
-    public record Stats(int classesScanned, int classesOptimized, int localsScalarReplaced, int localsKeptAuto) {}
+    private record HelperInfo(
+            String ownerInternal,
+            String origName,
+            String origDesc,
+            MethodTypeDesc origMtd,
+            String synthName,
+            MethodTypeDesc synthMtd,
+            Set<Integer> borrowedParamIndices,
+            Map<Integer, String> paramIndexToManagedOwner
+    ) {
+        String key() { return ownerInternal + "." + origName + origDesc; }
+    }
+
+    public record Stats(
+            int classesScanned,
+            int classesOptimized,
+            int localsScalarReplaced,
+            int localsKeptAuto,
+            int helpersSynthesized
+    ) {}
 
     private static final class Candidate {
+        final int id;
         final int slot;
         final String owner;
         final ManagedClassInfo info;
-        final int createIdx;
-        final int storeIdx;
+        final boolean isBorrowedParam;
+        final int paramIndex; // >= 0 if borrowed param
+        final int createIdx;  // >= 0 if local creation
+        final int storeIdx;   // >= 0 if local creation
         final InvokeInstruction createInv;
         final MethodTypeDesc staticCreateMtd;
         boolean escaped = false;
+        String escapeReason = null;
         int arenaSlot = -1;
         int handleSlot = -1;
 
-        Candidate(int slot, String owner, ManagedClassInfo info, int createIdx, int storeIdx,
+        // Local creation candidate
+        Candidate(int id, int slot, String owner, ManagedClassInfo info, int createIdx, int storeIdx,
                   InvokeInstruction createInv, MethodTypeDesc staticCreateMtd) {
+            this.id = id;
             this.slot = slot;
             this.owner = owner;
             this.info = info;
+            this.isBorrowedParam = false;
+            this.paramIndex = -1;
             this.createIdx = createIdx;
             this.storeIdx = storeIdx;
             this.createInv = createInv;
             this.staticCreateMtd = staticCreateMtd;
         }
+
+        // Borrowed parameter candidate (for static helper analysis)
+        Candidate(int id, int slot, int paramIndex, String owner, ManagedClassInfo info) {
+            this.id = id;
+            this.slot = slot;
+            this.owner = owner;
+            this.info = info;
+            this.isBorrowedParam = true;
+            this.paramIndex = paramIndex;
+            this.createIdx = -1;
+            this.storeIdx = -1;
+            this.createInv = null;
+            this.staticCreateMtd = null;
+        }
+
+        void escape(String reason) {
+            if (!escaped) {
+                escaped = true;
+                escapeReason = reason;
+            }
+        }
     }
+
+    private record HelperCallSite(int instrIdx, HelperInfo helper) {}
+
+    private record AnalysisResult(
+            List<Candidate> safeLocals,
+            List<Candidate> escapedLocals,
+            List<Candidate> safeBorrowedParams,
+            Set<Integer> safeSlots,
+            Map<Integer, Candidate> createIdxToCand,
+            Map<Integer, Candidate> storeIdxToCand,
+            Map<Integer, Candidate> loadIdxToCand,
+            Map<Integer, Candidate> invokeIdxToCand,
+            Map<Integer, HelperCallSite> helperCallSites
+    ) {}
+
+    private record ClassRecord(Path path, ClassModel model, String internalName) {}
 
     public static Stats optimizeDirectory(Path classesDir, boolean verbose) throws IOException {
         return optimizeDirectories(List.of(classesDir), verbose);
@@ -101,11 +184,14 @@ public final class GvmScopeOptimizer {
 
         ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
 
-        // Pass 1: Discover all GvmManaged .jless classes and their static arena bridges
+        // Pass 1: Parse all classes & discover GvmManaged classes
         Map<String, ManagedClassInfo> managedClasses = new HashMap<>();
+        List<ClassRecord> callerClasses = new ArrayList<>();
+
         for (Path p : classFiles) {
             byte[] bytes = Files.readAllBytes(p);
             ClassModel cm = cf.parse(bytes);
+            String thisName = cm.thisClass().asInternalName();
             boolean isManaged = false;
             for (var iface : cm.interfaces()) {
                 if (iface.asInternalName().equals(MANAGED_INTERNAL)) {
@@ -114,65 +200,170 @@ public final class GvmScopeOptimizer {
                 }
             }
             if (isManaged) {
-                managedClasses.put(cm.thisClass().asInternalName(), extractManagedInfo(cm));
+                managedClasses.put(thisName, extractManagedInfo(cm));
+            } else if (!thisName.startsWith("gvm/runtime/")) {
+                callerClasses.add(new ClassRecord(p, cm, thisName));
             }
         }
 
         if (managedClasses.isEmpty()) {
-            return new Stats(classFiles.size(), 0, 0, 0);
+            return new Stats(classFiles.size(), 0, 0, 0, 0);
         }
 
-        // Pass 2: Analyze & transform all non-managed Java caller classes
-        int classesOptimized = 0;
+        // Pass 2A: Inter-procedural fixed-point discovery of borrow-safe static helpers
+        Map<String, HelperInfo> borrowHelpers = new LinkedHashMap<>();
+        Map<String, AnalysisResult> helperAnalyses = new HashMap<>();
+        boolean discoveredNew;
+        do {
+            discoveredNew = false;
+            for (ClassRecord cr : callerClasses) {
+                for (MethodModel mm : cr.model().methods()) {
+                    if (mm.code().isEmpty()) continue;
+                    if ((mm.flags().flagsMask() & ClassFile.ACC_STATIC) == 0) continue;
+                    String mname = mm.methodName().stringValue();
+                    if (mname.endsWith("$gvm") || mname.equals("<clinit>")) continue;
+
+                    String fullKey = cr.internalName() + "." + mname + mm.methodType().stringValue();
+                    HelperInfo existingHi = borrowHelpers.get(fullKey);
+
+                    MethodTypeDesc mtd = mm.methodTypeSymbol();
+                    Map<Integer, String> managedParamOwners = new LinkedHashMap<>();
+                    for (int pi = 0; pi < mtd.parameterCount(); pi++) {
+                        ClassDesc pcd = mtd.parameterType(pi);
+                        if (pcd.isClassOrInterface()) {
+                            String pInt = internalNameOf(pcd);
+                            if (managedClasses.containsKey(pInt)) {
+                                managedParamOwners.put(pi, pInt);
+                            }
+                        }
+                    }
+                    if (managedParamOwners.isEmpty()) continue;
+                    if (existingHi != null && existingHi.borrowedParamIndices().size() == managedParamOwners.size()) continue;
+
+                    AnalysisResult res = analyzeMethod(mm, managedClasses, borrowHelpers, true);
+                    if (!res.safeBorrowedParams().isEmpty()) {
+                        Set<Integer> safeIndices = new LinkedHashSet<>();
+                        for (Candidate bc : res.safeBorrowedParams()) {
+                            safeIndices.add(bc.paramIndex);
+                        }
+                        if (existingHi != null && existingHi.borrowedParamIndices().equals(safeIndices)) continue;
+                        List<ClassDesc> synthParams = new ArrayList<>();
+                        for (int pi = 0; pi < mtd.parameterCount(); pi++) {
+                            if (safeIndices.contains(pi)) {
+                                synthParams.add(CD_ARENA);
+                                synthParams.add(ConstantDescs.CD_long);
+                            } else {
+                                synthParams.add(mtd.parameterType(pi));
+                            }
+                        }
+                        MethodTypeDesc synthMtd = MethodTypeDesc.of(mtd.returnType(), synthParams);
+                        HelperInfo hi = new HelperInfo(
+                                cr.internalName(),
+                                mname,
+                                mm.methodType().stringValue(),
+                                mtd,
+                                mname + "$gvm",
+                                synthMtd,
+                                safeIndices,
+                                managedParamOwners
+                        );
+                        borrowHelpers.put(fullKey, hi);
+                        helperAnalyses.put(fullKey, res);
+                        discoveredNew = true;
+                    }
+                }
+            }
+        } while (discoveredNew);
+
+        // Pass 2B: Analyze all caller methods, enforce @ZeroGc, and determine which helpers are actually invoked
+        Map<String, Map<String, AnalysisResult>> perClassMethodRewrites = new HashMap<>();
+        Set<String> usedHelperKeys = new LinkedHashSet<>();
         int totalReplaced = 0;
         int totalKeptAuto = 0;
 
-        for (Path p : classFiles) {
-            byte[] bytes = Files.readAllBytes(p);
-            ClassModel cm = cf.parse(bytes);
-            String thisName = cm.thisClass().asInternalName();
-            if (managedClasses.containsKey(thisName) || thisName.startsWith("gvm/runtime/")) {
-                continue;
-            }
+        for (ClassRecord cr : callerClasses) {
+            boolean classZeroGc = hasZeroGcAnnotation(cr.model());
+            Map<String, AnalysisResult> classRewrites = new HashMap<>();
 
-            Map<String, AnalysisResult> methodAnalyses = new HashMap<>();
-            boolean anyOptimizedInClass = false;
-
-            for (MethodModel mm : cm.methods()) {
+            for (MethodModel mm : cr.model().methods()) {
                 if (mm.code().isEmpty()) continue;
-                AnalysisResult res = analyzeMethod(cm, mm, managedClasses);
-                if (!res.safeCandidates.isEmpty() || !res.escapedCandidates.isEmpty()) {
+                String mname = mm.methodName().stringValue();
+                if (mname.endsWith("$gvm")) continue;
+
+                boolean methodZeroGc = classZeroGc || hasZeroGcAnnotation(mm);
+                AnalysisResult res = analyzeMethod(mm, managedClasses, borrowHelpers, false);
+
+                if (methodZeroGc && !res.escapedLocals().isEmpty()) {
+                    StringBuilder msg = new StringBuilder();
+                    msg.append("@ZeroGc violation in ")
+                            .append(cr.internalName().replace('/', '.'))
+                            .append('.').append(mname).append(':');
+                    for (Candidate c : res.escapedLocals()) {
+                        msg.append("\n  - ").append(simpleName(c.owner))
+                                .append(" escaped (").append(c.escapeReason != null ? c.escapeReason : "unknown").append(")");
+                    }
+                    throw new ZeroGcViolationException(msg.toString());
+                }
+
+                if (!res.safeLocals().isEmpty() || !res.escapedLocals().isEmpty()) {
                     if (verbose) {
-                        for (Candidate c : res.safeCandidates) {
-                            System.out.println("[GvmScopeOptimizer] " + thisName.replace('/', '.') + "."
-                                    + mm.methodName().stringValue() + ": local " + simpleName(c.owner)
-                                    + " -> scalar-replaced + pooled zero-GC arena (0 B heap)");
+                        for (Candidate c : res.safeLocals()) {
+                            System.out.println("[GvmScopeOptimizer] " + cr.internalName().replace('/', '.') + "."
+                                    + mname + ": local " + simpleName(c.owner)
+                                    + " -> scalar-replaced + pooled zero-GC arena (0 B heap)"
+                                    + (methodZeroGc ? " [@ZeroGc verified]" : ""));
                         }
-                        for (Candidate c : res.escapedCandidates) {
-                            System.out.println("[GvmScopeOptimizer] " + thisName.replace('/', '.') + "."
-                                    + mm.methodName().stringValue() + ": escaping " + simpleName(c.owner)
-                                    + " -> kept Arena.ofAuto() off-heap");
+                        for (Candidate c : res.escapedLocals()) {
+                            System.out.println("[GvmScopeOptimizer] " + cr.internalName().replace('/', '.') + "."
+                                    + mname + ": escaping " + simpleName(c.owner)
+                                    + " (" + (c.escapeReason != null ? c.escapeReason : "escaped")
+                                    + ") -> kept Arena.ofAuto() off-heap");
                         }
                     }
-                    totalReplaced += res.safeCandidates.size();
-                    totalKeptAuto += res.escapedCandidates.size();
+                    totalReplaced += res.safeLocals().size();
+                    totalKeptAuto += res.escapedLocals().size();
                 }
-                if (!res.safeCandidates.isEmpty()) {
-                    String mkey = mm.methodName().stringValue() + mm.methodType().stringValue();
-                    methodAnalyses.put(mkey, res);
-                    anyOptimizedInClass = true;
+
+                if (!res.safeLocals().isEmpty()) {
+                    String mkey = mname + mm.methodType().stringValue();
+                    classRewrites.put(mkey, res);
+                    for (HelperCallSite hcs : res.helperCallSites().values()) {
+                        collectTransitiveHelpers(hcs.helper().key(), helperAnalyses, usedHelperKeys);
+                    }
                 }
             }
 
-            if (anyOptimizedInClass) {
-                byte[] transformed = cf.transformClass(cm, (classBuilder, classElement) -> {
-                    if (classElement instanceof MethodModel mm) {
+            if (!classRewrites.isEmpty()) {
+                perClassMethodRewrites.put(cr.internalName(), classRewrites);
+            }
+        }
+
+        // Pass 3: Rewrite caller classes & synthesize referenced `$gvm` helper overloads
+        int classesOptimized = 0;
+        int helpersSynthesized = 0;
+
+        for (ClassRecord cr : callerClasses) {
+            Map<String, AnalysisResult> rewrites = perClassMethodRewrites.getOrDefault(cr.internalName(), Map.of());
+            List<MethodModel> helpersToSynth = new ArrayList<>();
+            for (MethodModel mm : cr.model().methods()) {
+                String fullKey = cr.internalName() + "." + mm.methodName().stringValue() + mm.methodType().stringValue();
+                if (usedHelperKeys.contains(fullKey)) {
+                    helpersToSynth.add(mm);
+                }
+            }
+
+            if (rewrites.isEmpty() && helpersToSynth.isEmpty()) continue;
+
+            byte[] transformed = cf.transformClass(cr.model(), new ClassTransform() {
+                @Override
+                public void accept(ClassBuilder cb, ClassElement ce) {
+                    if (ce instanceof MethodModel mm) {
                         String mkey = mm.methodName().stringValue() + mm.methodType().stringValue();
-                        AnalysisResult res = methodAnalyses.get(mkey);
+                        AnalysisResult res = rewrites.get(mkey);
                         if (res != null && mm.code().isPresent()) {
-                            classBuilder.transformMethod(mm, (mb, me) -> {
+                            cb.transformMethod(mm, (mb, me) -> {
                                 if (me instanceof CodeModel codeModel) {
-                                    mb.transformCode(codeModel, createScopeTransform(res));
+                                    mb.transformCode(codeModel, createLocalScopeTransform(res));
                                 } else {
                                     mb.with(me);
                                 }
@@ -180,14 +371,78 @@ public final class GvmScopeOptimizer {
                             return;
                         }
                     }
-                    classBuilder.with(classElement);
-                });
-                Files.write(p, transformed);
-                classesOptimized++;
+                    cb.with(ce);
+                }
+
+                @Override
+                public void atEnd(ClassBuilder cb) {
+                    for (MethodModel origHelper : helpersToSynth) {
+                        String fullKey = cr.internalName() + "." + origHelper.methodName().stringValue()
+                                + origHelper.methodType().stringValue();
+                        HelperInfo hi = borrowHelpers.get(fullKey);
+                        AnalysisResult hRes = helperAnalyses.get(fullKey);
+                        int flags = (origHelper.flags().flagsMask()
+                                & (ClassFile.ACC_PUBLIC | ClassFile.ACC_PRIVATE | ClassFile.ACC_PROTECTED))
+                                | ClassFile.ACC_STATIC | ClassFile.ACC_SYNTHETIC;
+                        cb.withMethod(hi.synthName(), hi.synthMtd(), flags, mb -> {
+                            mb.transformCode(origHelper.code().orElseThrow(),
+                                    createBorrowedHelperTransform(origHelper, hi, hRes));
+                        });
+                    }
+                }
+            });
+
+            if (verbose) {
+                for (MethodModel h : helpersToSynth) {
+                    String fullKey = cr.internalName() + "." + h.methodName().stringValue() + h.methodType().stringValue();
+                    HelperInfo hi = borrowHelpers.get(fullKey);
+                    System.out.println("[GvmScopeOptimizer] " + cr.internalName().replace('/', '.') + "."
+                            + hi.synthName() + ": synthesized inter-procedural borrow-safe overload");
+                }
             }
+            helpersSynthesized += helpersToSynth.size();
+            Files.write(cr.path(), transformed);
+            classesOptimized++;
         }
 
-        return new Stats(classFiles.size(), classesOptimized, totalReplaced, totalKeptAuto);
+        return new Stats(classFiles.size(), classesOptimized, totalReplaced, totalKeptAuto, helpersSynthesized);
+    }
+
+    private static void collectTransitiveHelpers(
+            String helperKey,
+            Map<String, AnalysisResult> helperAnalyses,
+            Set<String> used
+    ) {
+        if (!used.add(helperKey)) return;
+        AnalysisResult res = helperAnalyses.get(helperKey);
+        if (res != null) {
+            for (HelperCallSite hcs : res.helperCallSites().values()) {
+                collectTransitiveHelpers(hcs.helper().key(), helperAnalyses, used);
+            }
+        }
+    }
+
+    private static boolean hasZeroGcAnnotation(AttributedElement elem) {
+        for (Attribute<?> attr : elem.attributes()) {
+            if (attr instanceof RuntimeInvisibleAnnotationsAttribute ria) {
+                for (Annotation a : ria.annotations()) {
+                    if (a.className().stringValue().equals(ZERO_GC_ANN_DESC)) return true;
+                }
+            } else if (attr instanceof RuntimeVisibleAnnotationsAttribute rva) {
+                for (Annotation a : rva.annotations()) {
+                    if (a.className().stringValue().equals(ZERO_GC_ANN_DESC)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String internalNameOf(ClassDesc cd) {
+        String desc = cd.descriptorString();
+        if (desc.startsWith("L") && desc.endsWith(";")) {
+            return desc.substring(1, desc.length() - 1);
+        }
+        return desc;
     }
 
     private static String simpleName(String internalName) {
@@ -207,7 +462,7 @@ public final class GvmScopeOptimizer {
         }
 
         Map<String, MethodTypeDesc> factories = new HashMap<>();
-        Map<String, MethodTypeDesc> instanceOps = new HashMap<>();
+        Map<String, InstanceOp> instanceOps = new HashMap<>();
 
         for (MethodModel mm : cm.methods()) {
             String name = mm.methodName().stringValue();
@@ -216,7 +471,6 @@ public final class GvmScopeOptimizer {
             boolean isStatic = (mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0;
 
             if (isStatic && mtd.returnType().equals(selfCd)) {
-                // Static factory: create(p0, ...) -> Self; check matching create(GvmArena, p0, ...) -> J
                 List<ClassDesc> arenaParams = new ArrayList<>();
                 arenaParams.add(CD_ARENA);
                 arenaParams.addAll(mtd.parameterList());
@@ -226,32 +480,26 @@ public final class GvmScopeOptimizer {
                 }
             } else if (!isStatic) {
                 if (name.equals("offHeapBytes") && mtd.descriptorString().equals("()J")) {
-                    instanceOps.put(name + mtd.descriptorString(), null); // special marker
+                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.OFF_HEAP_BYTES, null));
                     continue;
                 }
-                // Instance op: op(p1, ...) -> R; check matching static op(GvmArena, long, p1, ...) -> R
+                if (name.equals("toString") && mtd.descriptorString().equals("()Ljava/lang/String;")) {
+                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.TO_STRING, null));
+                    continue;
+                }
                 List<ClassDesc> arenaParams = new ArrayList<>();
                 arenaParams.add(CD_ARENA);
                 arenaParams.add(ConstantDescs.CD_long);
                 arenaParams.addAll(mtd.parameterList());
                 MethodTypeDesc staticArenaMtd = MethodTypeDesc.of(mtd.returnType(), arenaParams);
                 if (staticMethods.contains(name + staticArenaMtd.descriptorString())) {
-                    instanceOps.put(name + mtd.descriptorString(), staticArenaMtd);
+                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.STATIC_BRIDGE, staticArenaMtd));
                 }
             }
         }
 
         return new ManagedClassInfo(internalName, factories, instanceOps);
     }
-
-    private record AnalysisResult(
-            List<Candidate> safeCandidates,
-            List<Candidate> escapedCandidates,
-            Map<Integer, Candidate> safeBySlot,
-            Map<Integer, Candidate> createIdxToCand,
-            Map<Integer, Candidate> storeIdxToCand,
-            Map<Integer, Candidate> invokeIdxToCand
-    ) {}
 
     private static int paramSlotCount(MethodModel mm) {
         int slots = (mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0 ? 0 : 1;
@@ -270,9 +518,10 @@ public final class GvmScopeOptimizer {
     }
 
     private static AnalysisResult analyzeMethod(
-            ClassModel cm,
             MethodModel mm,
-            Map<String, ManagedClassInfo> managedClasses
+            Map<String, ManagedClassInfo> managedClasses,
+            Map<String, HelperInfo> borrowHelpers,
+            boolean includeBorrowedParams
     ) {
         CodeModel code = mm.code().orElseThrow();
         List<CodeElement> elems = code.elementList();
@@ -290,11 +539,33 @@ public final class GvmScopeOptimizer {
             }
         }
 
-        // Step 1: Identify candidate `C x = C.create(...)` sites
         List<Candidate> allCandidates = new ArrayList<>();
-        Map<Integer, Candidate> bySlot = new HashMap<>();
-        Set<Integer> disqualifiedSlots = new HashSet<>();
+        int maxSlots = paramSlots;
+        for (CodeElement el : elems) {
+            if (el instanceof LoadInstruction ld) maxSlots = Math.max(maxSlots, ld.slot() + (isCat2(ld.typeKind()) ? 2 : 1));
+            else if (el instanceof StoreInstruction st) maxSlots = Math.max(maxSlots, st.slot() + (isCat2(st.typeKind()) ? 2 : 1));
+            else if (el instanceof IncrementInstruction inc) maxSlots = Math.max(maxSlots, inc.slot() + 1);
+        }
 
+        // Optional borrowed-parameter candidates for static helpers
+        if (includeBorrowedParams && (mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0) {
+            MethodTypeDesc mtd = mm.methodTypeSymbol();
+            int curSlot = 0;
+            for (int pi = 0; pi < mtd.parameterCount(); pi++) {
+                ClassDesc pcd = mtd.parameterType(pi);
+                if (pcd.isClassOrInterface()) {
+                    String pInt = internalNameOf(pcd);
+                    ManagedClassInfo info = managedClasses.get(pInt);
+                    if (info != null) {
+                        Candidate bc = new Candidate(allCandidates.size(), curSlot, pi, pInt, info);
+                        allCandidates.add(bc);
+                    }
+                }
+                curSlot += isCat2(pcd) ? 2 : 1;
+            }
+        }
+
+        // Local `C x = C.create(...)` candidates
         for (int i = 0; i < n; i++) {
             if (elems.get(i) instanceof InvokeInstruction inv && inv.opcode() == Opcode.INVOKESTATIC) {
                 String owner = inv.owner().asInternalName();
@@ -304,7 +575,6 @@ public final class GvmScopeOptimizer {
                 MethodTypeDesc staticCreateMtd = info.factories().get(sig);
                 if (staticCreateMtd == null) continue;
 
-                // Look for immediate ASTORE after skipping benign debug pseudo-elements
                 int j = i + 1;
                 while (j < n && (elems.get(j) instanceof LineNumber
                         || elems.get(j) instanceof LocalVariable
@@ -313,97 +583,185 @@ public final class GvmScopeOptimizer {
                 }
                 if (j < n && elems.get(j) instanceof StoreInstruction st && st.typeKind() == TypeKind.REFERENCE) {
                     int slot = st.slot();
-                    if (slot < paramSlots || bySlot.containsKey(slot)) {
-                        disqualifiedSlots.add(slot);
-                        if (bySlot.containsKey(slot)) bySlot.get(slot).escaped = true;
-                        Candidate c = new Candidate(slot, owner, info, i, j, inv, staticCreateMtd);
-                        c.escaped = true;
-                        allCandidates.add(c);
-                    } else {
-                        Candidate c = new Candidate(slot, owner, info, i, j, inv, staticCreateMtd);
-                        bySlot.put(slot, c);
-                        allCandidates.add(c);
+                    Candidate c = new Candidate(allCandidates.size(), slot, owner, info, i, j, inv, staticCreateMtd);
+                    if (slot < paramSlots) {
+                        c.escape("overwrites parameter slot");
                     }
+                    allCandidates.add(c);
                 } else {
-                    // Unstored factory result (e.g. `return RBTree.create();`) -> escaped
-                    Candidate c = new Candidate(-1, owner, info, i, -1, inv, staticCreateMtd);
-                    c.escaped = true;
+                    Candidate c = new Candidate(allCandidates.size(), -1, owner, info, i, -1, inv, staticCreateMtd);
+                    c.escape("unstored factory result (e.g. returned or passed directly)");
                     allCandidates.add(c);
                 }
             }
         }
 
         if (allCandidates.isEmpty()) {
-            return new AnalysisResult(List.of(), List.of(), Map.of(), Map.of(), Map.of(), Map.of());
+            return new AnalysisResult(List.of(), List.of(), List.of(), Set.of(),
+                    Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
         }
 
-        // Disqualify any candidate slot written by any other StoreInstruction anywhere in the method
-        for (int i = 0; i < n; i++) {
-            if (elems.get(i) instanceof StoreInstruction st) {
-                Candidate c = bySlot.get(st.slot());
-                if (c != null && i != c.storeIdx) {
-                    c.escaped = true;
-                    disqualifiedSlots.add(st.slot());
+        // Stabilize live-range escape analysis (exact per-instruction local-slot & operand-stack tags)
+        Map<Integer, Candidate> loadIdxToCand = new HashMap<>();
+        Map<Integer, Candidate> invokeIdxToCand = new HashMap<>();
+        Map<Integer, HelperCallSite> helperCallSites = new HashMap<>();
+
+        while (true) {
+            int escapedBefore = countEscaped(allCandidates);
+            loadIdxToCand.clear();
+            invokeIdxToCand.clear();
+            helperCallSites.clear();
+
+            Map<Integer, Candidate> createIdxMap = new HashMap<>();
+            Map<Integer, Candidate> storeIdxMap = new HashMap<>();
+            for (Candidate c : allCandidates) {
+                if (!c.escaped && !c.isBorrowedParam) {
+                    createIdxMap.put(c.createIdx, c);
+                    storeIdxMap.put(c.storeIdx, c);
                 }
             }
-        }
-        for (int s : disqualifiedSlots) {
-            Candidate c = bySlot.get(s);
-            if (c != null) c.escaped = true;
-        }
 
-        Map<Integer, Candidate> createIdxMap = new HashMap<>();
-        Map<Integer, Candidate> storeIdxMap = new HashMap<>();
-        for (Candidate c : bySlot.values()) {
-            if (!c.escaped) {
-                createIdxMap.put(c.createIdx, c);
-                storeIdxMap.put(c.storeIdx, c);
+            runAbstractStackSimulation(
+                    elems, maxSlots, labelToIdx, catches, allCandidates,
+                    createIdxMap, storeIdxMap, borrowHelpers,
+                    loadIdxToCand, invokeIdxToCand, helperCallSites
+            );
+
+            if (countEscaped(allCandidates) == escapedBefore) {
+                break;
             }
         }
 
-        // Step 2: Fixed-point abstract operand-stack simulation to verify zero escape
+        List<Candidate> safeLocals = new ArrayList<>();
+        List<Candidate> escapedLocals = new ArrayList<>();
+        List<Candidate> safeBorrowed = new ArrayList<>();
+        Set<Integer> safeSlots = new HashSet<>();
+        Map<Integer, Candidate> safeCreate = new HashMap<>();
+        Map<Integer, Candidate> safeStore = new HashMap<>();
+        Map<Integer, Candidate> safeLoad = new HashMap<>();
+        Map<Integer, Candidate> safeInvoke = new HashMap<>();
+
+        for (Candidate c : allCandidates) {
+            if (c.isBorrowedParam) {
+                if (!c.escaped) {
+                    safeBorrowed.add(c);
+                    safeSlots.add(c.slot);
+                }
+            } else if (!c.escaped) {
+                safeLocals.add(c);
+                safeSlots.add(c.slot);
+                safeCreate.put(c.createIdx, c);
+                safeStore.put(c.storeIdx, c);
+            } else {
+                escapedLocals.add(c);
+            }
+        }
+        for (var e : loadIdxToCand.entrySet()) {
+            if (!e.getValue().escaped) safeLoad.put(e.getKey(), e.getValue());
+        }
+        for (var e : invokeIdxToCand.entrySet()) {
+            if (!e.getValue().escaped) safeInvoke.put(e.getKey(), e.getValue());
+        }
+
+        return new AnalysisResult(safeLocals, escapedLocals, safeBorrowed, safeSlots,
+                safeCreate, safeStore, safeLoad, safeInvoke, helperCallSites);
+    }
+
+    private static int countEscaped(List<Candidate> cands) {
+        int cnt = 0;
+        for (Candidate c : cands) if (c.escaped) cnt++;
+        return cnt;
+    }
+
+    private static void runAbstractStackSimulation(
+            List<CodeElement> elems,
+            int maxSlots,
+            Map<Label, Integer> labelToIdx,
+            List<ExceptionCatch> catches,
+            List<Candidate> allCandidates,
+            Map<Integer, Candidate> createIdxMap,
+            Map<Integer, Candidate> storeIdxMap,
+            Map<String, HelperInfo> borrowHelpers,
+            Map<Integer, Candidate> loadIdxToCand,
+            Map<Integer, Candidate> invokeIdxToCand,
+            Map<Integer, HelperCallSite> helperCallSites
+    ) {
+        int n = elems.size();
         int[][] inStack = new int[n][];
+        int[][] inLocals = new int[n][];
         ArrayDeque<Integer> worklist = new ArrayDeque<>();
+
+        int[] initLocals = new int[maxSlots + 2];
+        Arrays.fill(initLocals, TAG_OTHER);
+        for (Candidate c : allCandidates) {
+            if (c.isBorrowedParam && !c.escaped) {
+                initLocals[c.slot] = c.id;
+            }
+        }
         inStack[0] = new int[0];
+        inLocals[0] = initLocals;
         worklist.add(0);
 
-        for (ExceptionCatch ec : catches) {
-            Integer hIdx = labelToIdx.get(ec.handler());
-            if (hIdx != null) {
-                int[] excStack = new int[]{TAG_OTHER};
-                if (inStack[hIdx] == null) {
-                    inStack[hIdx] = excStack;
-                    worklist.add(hIdx);
-                }
-            }
+        // Pre-resolve exception handler ranges
+        int[][] catchRanges = new int[catches.size()][3];
+        for (int ci = 0; ci < catches.size(); ci++) {
+            ExceptionCatch ec = catches.get(ci);
+            catchRanges[ci][0] = labelToIdx.getOrDefault(ec.tryStart(), 0);
+            catchRanges[ci][1] = labelToIdx.getOrDefault(ec.tryEnd(), n);
+            catchRanges[ci][2] = labelToIdx.getOrDefault(ec.handler(), -1);
         }
 
-        Map<Integer, Candidate> invokeIdxToCand = new HashMap<>();
         boolean simulationAborted = false;
 
         while (!worklist.isEmpty()) {
             int idx = worklist.poll();
             int[] st = inStack[idx];
-            if (st == null) continue;
-            CodeElement el = elems.get(idx);
+            int[] locs = inLocals[idx];
+            if (st == null || locs == null) continue;
 
+            // Propagate current locals into any active catch handler covering idx
+            for (int[] cr : catchRanges) {
+                if (cr[2] >= 0 && idx >= cr[0] && idx < cr[1]) {
+                    propagate(inStack, inLocals, cr[2], new int[]{TAG_OTHER}, locs, allCandidates, worklist);
+                }
+            }
+
+            CodeElement el = elems.get(idx);
             if (!(el instanceof Instruction ins)) {
                 if (idx + 1 < n) {
-                    propagate(inStack, idx + 1, st, bySlot, worklist);
+                    propagate(inStack, inLocals, idx + 1, st, locs, allCandidates, worklist);
                 }
                 continue;
             }
 
             List<Integer> stk = new ArrayList<>(st.length + 4);
             for (int v : st) stk.add(v);
+            int[] outLocals = locs.clone();
 
             boolean fallsThrough = true;
             List<Integer> branchTargets = new ArrayList<>();
 
             try {
                 if (ins instanceof LoadInstruction ld) {
-                    if (ld.typeKind() == TypeKind.REFERENCE && bySlot.containsKey(ld.slot()) && !bySlot.get(ld.slot()).escaped) {
-                        stk.add(ld.slot());
+                    if (ld.typeKind() == TypeKind.REFERENCE) {
+                        int tag = outLocals[ld.slot()];
+                        Candidate lc = (tag >= 0) ? allCandidates.get(tag) : null;
+                        Candidate prev = loadIdxToCand.get(idx);
+                        if (lc != null && !lc.escaped) {
+                            if (prev != null && prev != lc) {
+                                prev.escape("local slot merged across branches");
+                                lc.escape("local slot merged across branches");
+                                stk.add(TAG_OTHER);
+                            } else {
+                                loadIdxToCand.put(idx, lc);
+                                stk.add(lc.id);
+                            }
+                        } else {
+                            if (prev != null) {
+                                prev.escape("local slot merged with non-candidate value");
+                            }
+                            stk.add(TAG_OTHER);
+                        }
                     } else {
                         pushOther(stk, isCat2(ld.typeKind()) ? 2 : 1);
                     }
@@ -412,26 +770,75 @@ public final class GvmScopeOptimizer {
                     Candidate expected = storeIdxMap.get(idx);
                     if (expected != null && count == 1) {
                         int popped = popOne(stk);
-                        if (popped != expected.slot && popped >= 0) {
-                            markEscaped(bySlot, popped);
+                        if (popped != expected.id && popped >= 0) {
+                            markEscaped(allCandidates, popped, "copied to another local variable");
                         }
+                        outLocals[store.slot()] = expected.id;
                     } else {
-                        popAndEscape(stk, count, bySlot);
+                        popAndEscape(stk, count, allCandidates, "copied to another local variable");
+                        outLocals[store.slot()] = TAG_OTHER;
+                        if (count == 2 && store.slot() + 1 < outLocals.length) {
+                            outLocals[store.slot() + 1] = TAG_OTHER;
+                        }
                     }
                 } else if (ins instanceof InvokeInstruction inv) {
                     MethodTypeDesc mtd = inv.typeSymbol();
-                    int argSlots = 0;
-                    for (ClassDesc p : mtd.parameterList()) argSlots += isCat2(p) ? 2 : 1;
-                    popAndEscape(stk, argSlots, bySlot);
+                    String calleeKey = inv.owner().asInternalName() + "." + inv.name().stringValue() + inv.type().stringValue();
+                    HelperInfo helper = (inv.opcode() == Opcode.INVOKESTATIC) ? borrowHelpers.get(calleeKey) : null;
+
+                    int pCount = mtd.parameterCount();
+                    int[] argTags = new int[pCount];
+                    for (int pi = pCount - 1; pi >= 0; pi--) {
+                        if (isCat2(mtd.parameterType(pi))) {
+                            int t2 = popOne(stk);
+                            int t1 = popOne(stk);
+                            markEscaped(allCandidates, t1, "passed to " + inv.name().stringValue());
+                            markEscaped(allCandidates, t2, "passed to " + inv.name().stringValue());
+                            argTags[pi] = TAG_OTHER;
+                        } else {
+                            argTags[pi] = popOne(stk);
+                        }
+                    }
+
+                    boolean rewriteAsHelper = false;
+                    if (helper != null) {
+                        boolean allBorrowedMatch = true;
+                        for (int bpi : helper.borrowedParamIndices()) {
+                            int tag = argTags[bpi];
+                            Candidate bc = tag >= 0 ? allCandidates.get(tag) : null;
+                            if (bc == null || bc.escaped
+                                    || !bc.owner.equals(helper.paramIndexToManagedOwner().get(bpi))) {
+                                allBorrowedMatch = false;
+                                break;
+                            }
+                        }
+                        if (allBorrowedMatch) {
+                            rewriteAsHelper = true;
+                            helperCallSites.put(idx, new HelperCallSite(idx, helper));
+                            for (int pi = 0; pi < pCount; pi++) {
+                                if (!helper.borrowedParamIndices().contains(pi)) {
+                                    markEscaped(allCandidates, argTags[pi], "passed to " + inv.name().stringValue());
+                                }
+                            }
+                        }
+                    }
+
+                    if (!rewriteAsHelper) {
+                        for (int pi = 0; pi < pCount; pi++) {
+                            markEscaped(allCandidates, argTags[pi],
+                                    "passed to non-borrowing method " + simpleName(inv.owner().asInternalName())
+                                            + "." + inv.name().stringValue());
+                        }
+                    }
 
                     Candidate createCand = createIdxMap.get(idx);
                     if (createCand != null) {
-                        stk.add(createCand.slot);
+                        stk.add(createCand.id);
                     } else {
                         if (inv.opcode() != Opcode.INVOKESTATIC) {
                             int recv = popOne(stk);
                             if (recv >= 0) {
-                                Candidate rc = bySlot.get(recv);
+                                Candidate rc = allCandidates.get(recv);
                                 String sig = inv.name().stringValue() + inv.type().stringValue();
                                 if (rc != null && !rc.escaped
                                         && inv.opcode() == Opcode.INVOKEVIRTUAL
@@ -439,7 +846,7 @@ public final class GvmScopeOptimizer {
                                         && rc.info.instanceOps().containsKey(sig)) {
                                     invokeIdxToCand.put(idx, rc);
                                 } else {
-                                    markEscaped(bySlot, recv);
+                                    markEscaped(allCandidates, recv, "called unsupported method " + inv.name().stringValue());
                                 }
                             }
                         }
@@ -451,7 +858,7 @@ public final class GvmScopeOptimizer {
                     MethodTypeDesc mtd = indy.typeSymbol();
                     int argSlots = 0;
                     for (ClassDesc p : mtd.parameterList()) argSlots += isCat2(p) ? 2 : 1;
-                    popAndEscape(stk, argSlots, bySlot);
+                    popAndEscape(stk, argSlots, allCandidates, "captured by lambda / invokedynamic");
                     if (!mtd.returnType().equals(ConstantDescs.CD_void)) {
                         pushOther(stk, isCat2(mtd.returnType()) ? 2 : 1);
                     }
@@ -459,103 +866,84 @@ public final class GvmScopeOptimizer {
                     int fSlots = isCat2(fi.typeSymbol()) ? 2 : 1;
                     switch (fi.opcode()) {
                         case GETSTATIC -> pushOther(stk, fSlots);
-                        case PUTSTATIC -> popAndEscape(stk, fSlots, bySlot);
+                        case PUTSTATIC -> popAndEscape(stk, fSlots, allCandidates, "stored into static field " + fi.name().stringValue());
                         case GETFIELD -> {
-                            popAndEscape(stk, 1, bySlot);
+                            popAndEscape(stk, 1, allCandidates, "field access " + fi.name().stringValue());
                             pushOther(stk, fSlots);
                         }
-                        case PUTFIELD -> popAndEscape(stk, fSlots + 1, bySlot);
+                        case PUTFIELD -> popAndEscape(stk, fSlots + 1, allCandidates, "stored into field " + fi.name().stringValue());
                         default -> simulationAborted = true;
                     }
                 } else if (ins instanceof ConstantInstruction ci) {
                     pushOther(stk, isCat2(ci.typeKind()) ? 2 : 1);
                 } else if (ins instanceof OperatorInstruction op) {
                     int[] delta = operatorPopPush(op.opcode());
-                    popAndEscape(stk, delta[0], bySlot);
+                    popAndEscape(stk, delta[0], allCandidates, "operator " + op.opcode());
                     pushOther(stk, delta[1]);
                 } else if (ins instanceof ConvertInstruction cv) {
-                    popAndEscape(stk, isCat2(cv.fromType()) ? 2 : 1, bySlot);
+                    popAndEscape(stk, isCat2(cv.fromType()) ? 2 : 1, allCandidates, "type conversion");
                     pushOther(stk, isCat2(cv.toType()) ? 2 : 1);
                 } else if (ins instanceof StackInstruction si) {
-                    // Conservatively mark any candidate touched by stack manipulation as escaped
                     switch (si.opcode()) {
-                        case POP -> popAndEscape(stk, 1, bySlot);
-                        case POP2 -> popAndEscape(stk, 2, bySlot);
+                        case POP -> popAndEscape(stk, 1, allCandidates, "discarded on stack (POP)");
+                        case POP2 -> popAndEscape(stk, 2, allCandidates, "discarded on stack (POP2)");
                         case DUP -> {
                             int v1 = popOne(stk);
-                            markEscaped(bySlot, v1);
+                            markEscaped(allCandidates, v1, "duplicated on stack (DUP)");
                             pushOther(stk, 2);
                         }
-                        case DUP_X1 -> {
-                            popAndEscape(stk, 2, bySlot);
-                            pushOther(stk, 3);
-                        }
-                        case DUP_X2 -> {
-                            popAndEscape(stk, 3, bySlot);
-                            pushOther(stk, 4);
-                        }
-                        case DUP2 -> {
-                            popAndEscape(stk, 2, bySlot);
-                            pushOther(stk, 4);
-                        }
-                        case DUP2_X1 -> {
-                            popAndEscape(stk, 3, bySlot);
-                            pushOther(stk, 5);
-                        }
-                        case DUP2_X2 -> {
-                            popAndEscape(stk, 4, bySlot);
-                            pushOther(stk, 6);
-                        }
-                        case SWAP -> {
-                            popAndEscape(stk, 2, bySlot);
-                            pushOther(stk, 2);
-                        }
+                        case DUP_X1 -> { popAndEscape(stk, 2, allCandidates, "DUP_X1"); pushOther(stk, 3); }
+                        case DUP_X2 -> { popAndEscape(stk, 3, allCandidates, "DUP_X2"); pushOther(stk, 4); }
+                        case DUP2 -> { popAndEscape(stk, 2, allCandidates, "DUP2"); pushOther(stk, 4); }
+                        case DUP2_X1 -> { popAndEscape(stk, 3, allCandidates, "DUP2_X1"); pushOther(stk, 5); }
+                        case DUP2_X2 -> { popAndEscape(stk, 4, allCandidates, "DUP2_X2"); pushOther(stk, 6); }
+                        case SWAP -> { popAndEscape(stk, 2, allCandidates, "SWAP"); pushOther(stk, 2); }
                         default -> simulationAborted = true;
                     }
                 } else if (ins instanceof BranchInstruction br) {
                     int pops = branchPops(br.opcode());
-                    popAndEscape(stk, pops, bySlot);
+                    popAndEscape(stk, pops, allCandidates, "reference comparison (" + br.opcode() + ")");
                     Integer tIdx = labelToIdx.get(br.target());
                     if (tIdx != null) branchTargets.add(tIdx);
                     if (br.opcode() == Opcode.GOTO || br.opcode() == Opcode.GOTO_W) {
                         fallsThrough = false;
                     }
                 } else if (ins instanceof TableSwitchInstruction ts) {
-                    popAndEscape(stk, 1, bySlot);
+                    popAndEscape(stk, 1, allCandidates, "tableswitch");
                     fallsThrough = false;
                     addLabelTarget(labelToIdx, ts.defaultTarget(), branchTargets);
                     for (SwitchCase sc : ts.cases()) addLabelTarget(labelToIdx, sc.target(), branchTargets);
                 } else if (ins instanceof LookupSwitchInstruction ls) {
-                    popAndEscape(stk, 1, bySlot);
+                    popAndEscape(stk, 1, allCandidates, "lookupswitch");
                     fallsThrough = false;
                     addLabelTarget(labelToIdx, ls.defaultTarget(), branchTargets);
                     for (SwitchCase sc : ls.cases()) addLabelTarget(labelToIdx, sc.target(), branchTargets);
-                } else if (ins instanceof ReturnInstruction ret) {
-                    for (int v : stk) markEscaped(bySlot, v);
+                } else if (ins instanceof ReturnInstruction) {
+                    for (int v : stk) markEscaped(allCandidates, v, "returned from method (ARETURN)");
                     fallsThrough = false;
                 } else if (ins instanceof ThrowInstruction) {
-                    for (int v : stk) markEscaped(bySlot, v);
+                    for (int v : stk) markEscaped(allCandidates, v, "thrown (ATHROW)");
                     fallsThrough = false;
                 } else if (ins instanceof ArrayLoadInstruction al) {
-                    popAndEscape(stk, 2, bySlot);
+                    popAndEscape(stk, 2, allCandidates, "array load");
                     pushOther(stk, isCat2(al.typeKind()) ? 2 : 1);
                 } else if (ins instanceof ArrayStoreInstruction as) {
-                    popAndEscape(stk, 2 + (isCat2(as.typeKind()) ? 2 : 1), bySlot);
+                    popAndEscape(stk, 2 + (isCat2(as.typeKind()) ? 2 : 1), allCandidates, "stored into array (AASTORE)");
                 } else if (ins instanceof NewObjectInstruction) {
                     pushOther(stk, 1);
                 } else if (ins instanceof NewPrimitiveArrayInstruction || ins instanceof NewReferenceArrayInstruction) {
-                    popAndEscape(stk, 1, bySlot);
+                    popAndEscape(stk, 1, allCandidates, "newarray");
                     pushOther(stk, 1);
                 } else if (ins instanceof NewMultiArrayInstruction nma) {
-                    popAndEscape(stk, nma.dimensions(), bySlot);
+                    popAndEscape(stk, nma.dimensions(), allCandidates, "multianewarray");
                     pushOther(stk, 1);
-                } else if (ins instanceof TypeCheckInstruction) {
-                    popAndEscape(stk, 1, bySlot);
+                } else if (ins instanceof TypeCheckInstruction tc) {
+                    popAndEscape(stk, 1, allCandidates, tc.opcode().toString());
                     pushOther(stk, 1);
                 } else if (ins instanceof IncrementInstruction || ins instanceof NopInstruction) {
                     // no stack effect
                 } else if (ins instanceof MonitorInstruction) {
-                    popAndEscape(stk, 1, bySlot);
+                    popAndEscape(stk, 1, allCandidates, "synchronized monitor");
                 } else {
                     simulationAborted = true;
                 }
@@ -564,7 +952,7 @@ public final class GvmScopeOptimizer {
             }
 
             if (simulationAborted) {
-                for (Candidate c : allCandidates) c.escaped = true;
+                for (Candidate c : allCandidates) c.escape("unsupported bytecode pattern");
                 break;
             }
 
@@ -572,37 +960,12 @@ public final class GvmScopeOptimizer {
             for (int k = 0; k < stk.size(); k++) out[k] = stk.get(k);
 
             if (fallsThrough && idx + 1 < n) {
-                propagate(inStack, idx + 1, out, bySlot, worklist);
+                propagate(inStack, inLocals, idx + 1, out, outLocals, allCandidates, worklist);
             }
             for (int tgt : branchTargets) {
-                propagate(inStack, tgt, out, bySlot, worklist);
+                propagate(inStack, inLocals, tgt, out, outLocals, allCandidates, worklist);
             }
         }
-
-        List<Candidate> safe = new ArrayList<>();
-        List<Candidate> escaped = new ArrayList<>();
-        Map<Integer, Candidate> safeBySlot = new HashMap<>();
-        Map<Integer, Candidate> safeCreate = new HashMap<>();
-        Map<Integer, Candidate> safeStore = new HashMap<>();
-        Map<Integer, Candidate> safeInvoke = new HashMap<>();
-
-        for (Candidate c : allCandidates) {
-            if (!c.escaped) {
-                safe.add(c);
-                safeBySlot.put(c.slot, c);
-                safeCreate.put(c.createIdx, c);
-                safeStore.put(c.storeIdx, c);
-            } else {
-                escaped.add(c);
-            }
-        }
-        for (var e : invokeIdxToCand.entrySet()) {
-            if (!e.getValue().escaped) {
-                safeInvoke.put(e.getKey(), e.getValue());
-            }
-        }
-
-        return new AnalysisResult(safe, escaped, safeBySlot, safeCreate, safeStore, safeInvoke);
     }
 
     private static void addLabelTarget(Map<Label, Integer> map, Label l, List<Integer> out) {
@@ -612,32 +975,41 @@ public final class GvmScopeOptimizer {
 
     private static void propagate(
             int[][] inStack,
+            int[][] inLocals,
             int targetIdx,
-            int[] incoming,
-            Map<Integer, Candidate> bySlot,
+            int[] incomingStack,
+            int[] incomingLocals,
+            List<Candidate> allCandidates,
             ArrayDeque<Integer> worklist
     ) {
-        int[] existing = inStack[targetIdx];
-        if (existing == null) {
-            inStack[targetIdx] = incoming.clone();
+        int[] existingStack = inStack[targetIdx];
+        int[] existingLocals = inLocals[targetIdx];
+        if (existingStack == null || existingLocals == null) {
+            inStack[targetIdx] = incomingStack.clone();
+            inLocals[targetIdx] = incomingLocals.clone();
             worklist.add(targetIdx);
             return;
         }
-        if (existing.length != incoming.length) {
-            // Stack height mismatch should not occur in valid bytecode; conservatively escape any candidate
-            for (int v : existing) markEscaped(bySlot, v);
-            for (int v : incoming) markEscaped(bySlot, v);
-            return;
-        }
         boolean changed = false;
-        for (int i = 0; i < existing.length; i++) {
-            if (existing[i] != incoming[i]) {
-                markEscaped(bySlot, existing[i]);
-                markEscaped(bySlot, incoming[i]);
-                if (existing[i] != TAG_OTHER) {
-                    existing[i] = TAG_OTHER;
-                    changed = true;
+        if (existingStack.length != incomingStack.length) {
+            for (int v : existingStack) markEscaped(allCandidates, v, "stack height mismatch at merge");
+            for (int v : incomingStack) markEscaped(allCandidates, v, "stack height mismatch at merge");
+        } else {
+            for (int i = 0; i < existingStack.length; i++) {
+                if (existingStack[i] != incomingStack[i]) {
+                    markEscaped(allCandidates, existingStack[i], "merged across control-flow branch");
+                    markEscaped(allCandidates, incomingStack[i], "merged across control-flow branch");
+                    if (existingStack[i] != TAG_OTHER) {
+                        existingStack[i] = TAG_OTHER;
+                        changed = true;
+                    }
                 }
+            }
+        }
+        for (int i = 0; i < existingLocals.length; i++) {
+            if (existingLocals[i] != incomingLocals[i] && existingLocals[i] != TAG_OTHER) {
+                existingLocals[i] = TAG_OTHER;
+                changed = true;
             }
         }
         if (changed) {
@@ -645,10 +1017,9 @@ public final class GvmScopeOptimizer {
         }
     }
 
-    private static void markEscaped(Map<Integer, Candidate> bySlot, int tag) {
+    private static void markEscaped(List<Candidate> allCandidates, int tag, String reason) {
         if (tag >= 0) {
-            Candidate c = bySlot.get(tag);
-            if (c != null) c.escaped = true;
+            allCandidates.get(tag).escape(reason);
         }
     }
 
@@ -656,9 +1027,9 @@ public final class GvmScopeOptimizer {
         return stk.remove(stk.size() - 1);
     }
 
-    private static void popAndEscape(List<Integer> stk, int count, Map<Integer, Candidate> bySlot) {
+    private static void popAndEscape(List<Integer> stk, int count, List<Candidate> allCandidates, String reason) {
         for (int i = 0; i < count; i++) {
-            markEscaped(bySlot, popOne(stk));
+            markEscaped(allCandidates, popOne(stk), reason);
         }
     }
 
@@ -691,7 +1062,8 @@ public final class GvmScopeOptimizer {
         };
     }
 
-    private static CodeTransform createScopeTransform(AnalysisResult res) {
+    // Rewrites a regular caller method that owns local non-escaping GvmManaged variables
+    private static CodeTransform createLocalScopeTransform(AnalysisResult res) {
         return new CodeTransform() {
             int idx = 0;
             int excSlot;
@@ -701,7 +1073,7 @@ public final class GvmScopeOptimizer {
 
             @Override
             public void atStart(CodeBuilder cb) {
-                for (Candidate c : res.safeCandidates) {
+                for (Candidate c : res.safeLocals()) {
                     c.arenaSlot = cb.allocateLocal(TypeKind.REFERENCE);
                     c.handleSlot = cb.allocateLocal(TypeKind.LONG);
                     cb.aconst_null();
@@ -720,92 +1092,41 @@ public final class GvmScopeOptimizer {
             public void accept(CodeBuilder cb, CodeElement el) {
                 int i = idx++;
 
-                // Drop debug LocalVariable entries for scalar-replaced local slots
-                if (el instanceof LocalVariable lv && res.safeBySlot.containsKey(lv.slot())) {
-                    return;
-                }
-                if (el instanceof LocalVariableType lvt && res.safeBySlot.containsKey(lvt.slot())) {
-                    return;
-                }
+                if (el instanceof LocalVariable lv && res.safeSlots().contains(lv.slot())) return;
+                if (el instanceof LocalVariableType lvt && res.safeSlots().contains(lvt.slot())) return;
 
-                // Rewrite `C.create(args)` -> acquire/reset pooled arena + `C.create($arena, args)` -> `LSTORE $handle`
-                Candidate createCand = res.createIdxToCand.get(i);
+                Candidate createCand = res.createIdxToCand().get(i);
                 if (createCand != null) {
-                    MethodTypeDesc factoryMtd = createCand.createInv.typeSymbol();
-                    List<ClassDesc> params = factoryMtd.parameterList();
-                    int[] tmpSlots = new int[params.size()];
-                    for (int p = 0; p < params.size(); p++) {
-                        tmpSlots[p] = cb.allocateLocal(TypeKind.from(params.get(p)));
-                    }
-                    // Spill arguments (reverse order from operand stack)
-                    for (int p = params.size() - 1; p >= 0; p--) {
-                        cb.storeLocal(TypeKind.from(params.get(p)), tmpSlots[p]);
-                    }
+                    emitLocalCreate(cb, createCand);
+                    return;
+                }
+                if (res.storeIdxToCand().containsKey(i)) return;
 
-                    // Acquire pooled arena once (or reset O(1) if re-entered in a loop)
-                    Label reuseLabel = cb.newLabel();
-                    Label readyLabel = cb.newLabel();
-                    cb.aload(createCand.arenaSlot);
-                    cb.ifnonnull(reuseLabel);
-                    cb.invokestatic(CD_ARENA, "acquirePooled", MTD_ACQUIRE_POOLED);
-                    cb.astore(createCand.arenaSlot);
-                    cb.goto_(readyLabel);
-                    cb.labelBinding(reuseLabel);
-                    cb.aload(createCand.arenaSlot);
-                    cb.invokevirtual(CD_ARENA, "reset", MTD_RESET);
-                    cb.labelBinding(readyLabel);
-
-                    // Push ($arena, origArgs...) and invoke static arena creator
-                    cb.aload(createCand.arenaSlot);
-                    for (int p = 0; p < params.size(); p++) {
-                        cb.loadLocal(TypeKind.from(params.get(p)), tmpSlots[p]);
-                    }
-                    cb.invokestatic(
-                            ClassDesc.ofInternalName(createCand.owner),
-                            createCand.createInv.name().stringValue(),
-                            createCand.staticCreateMtd
-                    );
-                    cb.lstore(createCand.handleSlot);
+                Candidate loadCand = res.loadIdxToCand().get(i);
+                if (loadCand != null) {
+                    cb.aload(loadCand.arenaSlot);
+                    cb.lload(loadCand.handleSlot);
                     return;
                 }
 
-                // Skip original `ASTORE c.slot` (handle already stored in c.handleSlot)
-                if (res.storeIdxToCand.containsKey(i)) {
-                    return;
-                }
-
-                // Rewrite `ALOAD c.slot` -> `ALOAD $arena; LLOAD $handle`
-                if (el instanceof LoadInstruction ld && ld.typeKind() == TypeKind.REFERENCE) {
-                    Candidate loadCand = res.safeBySlot.get(ld.slot());
-                    if (loadCand != null) {
-                        cb.aload(loadCand.arenaSlot);
-                        cb.lload(loadCand.handleSlot);
-                        return;
-                    }
-                }
-
-                // Rewrite `INVOKEVIRTUAL C.op(...)` -> `INVOKESTATIC C.op(GvmArena, long, ...)`
-                Candidate invCand = res.invokeIdxToCand.get(i);
+                Candidate invCand = res.invokeIdxToCand().get(i);
                 if (invCand != null && el instanceof InvokeInstruction inv) {
-                    String sig = inv.name().stringValue() + inv.type().stringValue();
-                    MethodTypeDesc staticOpMtd = invCand.info.instanceOps().get(sig);
-                    if (staticOpMtd == null) {
-                        // offHeapBytes()J -> pop handle, call arena.usedBytes()
-                        cb.pop2();
-                        cb.invokevirtual(CD_ARENA, "usedBytes", MTD_USED_BYTES);
-                    } else {
-                        cb.invokestatic(
-                                ClassDesc.ofInternalName(invCand.owner),
-                                inv.name().stringValue(),
-                                staticOpMtd
-                        );
-                    }
+                    emitInstanceOpRewrite(cb, invCand, inv);
                     return;
                 }
 
-                // Release all pooled arenas cleanly right before every return instruction
+                HelperCallSite hcs = res.helperCallSites().get(i);
+                if (hcs != null) {
+                    cb.invokestatic(
+                            ClassDesc.ofInternalName(hcs.helper().ownerInternal()),
+                            hcs.helper().synthName(),
+                            hcs.helper().synthMtd()
+                    );
+                    return;
+                }
+
                 if (el instanceof ReturnInstruction) {
-                    emitReleaseAll(cb, res.safeCandidates);
+                    emitReleaseAll(cb, res.safeLocals());
                     cb.with(el);
                     return;
                 }
@@ -818,7 +1139,7 @@ public final class GvmScopeOptimizer {
                 cb.labelBinding(tryEnd);
                 cb.labelBinding(catchHandler);
                 cb.astore(excSlot);
-                emitReleaseAll(cb, res.safeCandidates);
+                emitReleaseAll(cb, res.safeLocals());
                 cb.aload(excSlot);
                 cb.athrow();
                 cb.exceptionCatchAll(tryStart, tryEnd, catchHandler);
@@ -826,8 +1147,229 @@ public final class GvmScopeOptimizer {
         };
     }
 
-    private static void emitReleaseAll(CodeBuilder cb, List<Candidate> safeCandidates) {
-        for (Candidate c : safeCandidates) {
+    // Synthesizes a borrow-safe `$gvm` static helper overload (with remapped parameter & local slots)
+    private static CodeTransform createBorrowedHelperTransform(
+            MethodModel origHelper,
+            HelperInfo hi,
+            AnalysisResult res
+    ) {
+        MethodTypeDesc origMtd = hi.origMtd();
+        CodeModel origCode = origHelper.code().orElseThrow();
+        int origParamSlots = paramSlotCount(origHelper);
+        int shift = hi.borrowedParamIndices().size() * 2;
+
+        // Build exact oldSlot -> newSlot mapping for non-borrowed parameters & all body locals
+        int maxOrigSlot = origParamSlots;
+        for (CodeElement el : origCode.elementList()) {
+            if (el instanceof LoadInstruction ld) maxOrigSlot = Math.max(maxOrigSlot, ld.slot() + (isCat2(ld.typeKind()) ? 2 : 1));
+            else if (el instanceof StoreInstruction st) maxOrigSlot = Math.max(maxOrigSlot, st.slot() + (isCat2(st.typeKind()) ? 2 : 1));
+            else if (el instanceof IncrementInstruction inc) maxOrigSlot = Math.max(maxOrigSlot, inc.slot() + 1);
+        }
+
+        int[] slotMap = new int[maxOrigSlot + 4];
+        Map<Integer, Integer> borrowedArenaSlot = new HashMap<>();
+        Map<Integer, Integer> borrowedHandleSlot = new HashMap<>();
+
+        int oldSlot = 0;
+        int newSlot = 0;
+        for (int pi = 0; pi < origMtd.parameterCount(); pi++) {
+            int w = isCat2(origMtd.parameterType(pi)) ? 2 : 1;
+            if (hi.borrowedParamIndices().contains(pi)) {
+                borrowedArenaSlot.put(oldSlot, newSlot);
+                borrowedHandleSlot.put(oldSlot, newSlot + 1);
+                newSlot += 3;
+            } else {
+                slotMap[oldSlot] = newSlot;
+                newSlot += w;
+            }
+            oldSlot += w;
+        }
+        for (int s = origParamSlots; s < slotMap.length; s++) {
+            slotMap[s] = s + shift;
+        }
+        final int[] nextFresh = { maxOrigSlot + shift + 2 };
+
+        return new CodeTransform() {
+            int idx = 0;
+            int excSlot = -1;
+            Label tryStart;
+            Label tryEnd;
+            Label catchHandler;
+            final boolean hasLocals = !res.safeLocals().isEmpty();
+
+            @Override
+            public void atStart(CodeBuilder cb) {
+                for (Candidate bc : res.safeBorrowedParams()) {
+                    bc.arenaSlot = borrowedArenaSlot.get(bc.slot);
+                    bc.handleSlot = borrowedHandleSlot.get(bc.slot);
+                }
+                if (hasLocals) {
+                    for (Candidate lc : res.safeLocals()) {
+                        lc.arenaSlot = nextFresh[0]++;
+                        lc.handleSlot = nextFresh[0];
+                        nextFresh[0] += 2;
+                        cb.aconst_null();
+                        cb.astore(lc.arenaSlot);
+                        cb.lconst_0();
+                        cb.lstore(lc.handleSlot);
+                    }
+                    excSlot = nextFresh[0]++;
+                    tryStart = cb.newLabel();
+                    tryEnd = cb.newLabel();
+                    catchHandler = cb.newLabel();
+                    cb.labelBinding(tryStart);
+                }
+            }
+
+            @Override
+            public void accept(CodeBuilder cb, CodeElement el) {
+                int i = idx++;
+
+                if (el instanceof LocalVariable || el instanceof LocalVariableType) return;
+
+                Candidate createCand = res.createIdxToCand().get(i);
+                if (createCand != null) {
+                    emitLocalCreateExplicit(cb, createCand, nextFresh);
+                    return;
+                }
+                if (res.storeIdxToCand().containsKey(i)) return;
+
+                Candidate loadCand = res.loadIdxToCand().get(i);
+                if (loadCand != null) {
+                    cb.aload(loadCand.arenaSlot);
+                    cb.lload(loadCand.handleSlot);
+                    return;
+                }
+                if (el instanceof LoadInstruction ld) {
+                    cb.loadLocal(ld.typeKind(), slotMap[ld.slot()]);
+                    return;
+                }
+
+                if (el instanceof StoreInstruction st) {
+                    cb.storeLocal(st.typeKind(), slotMap[st.slot()]);
+                    return;
+                }
+
+                if (el instanceof IncrementInstruction inc) {
+                    cb.iinc(slotMap[inc.slot()], inc.constant());
+                    return;
+                }
+
+                Candidate invCand = res.invokeIdxToCand().get(i);
+                if (invCand != null && el instanceof InvokeInstruction inv) {
+                    emitInstanceOpRewrite(cb, invCand, inv);
+                    return;
+                }
+
+                HelperCallSite hcs = res.helperCallSites().get(i);
+                if (hcs != null) {
+                    cb.invokestatic(
+                            ClassDesc.ofInternalName(hcs.helper().ownerInternal()),
+                            hcs.helper().synthName(),
+                            hcs.helper().synthMtd()
+                    );
+                    return;
+                }
+
+                if (hasLocals && el instanceof ReturnInstruction) {
+                    emitReleaseAll(cb, res.safeLocals());
+                    cb.with(el);
+                    return;
+                }
+
+                cb.with(el);
+            }
+
+            @Override
+            public void atEnd(CodeBuilder cb) {
+                if (hasLocals) {
+                    cb.labelBinding(tryEnd);
+                    cb.labelBinding(catchHandler);
+                    cb.astore(excSlot);
+                    emitReleaseAll(cb, res.safeLocals());
+                    cb.aload(excSlot);
+                    cb.athrow();
+                    cb.exceptionCatchAll(tryStart, tryEnd, catchHandler);
+                }
+            }
+        };
+    }
+
+    private static void emitLocalCreate(CodeBuilder cb, Candidate createCand) {
+        MethodTypeDesc factoryMtd = createCand.createInv.typeSymbol();
+        List<ClassDesc> params = factoryMtd.parameterList();
+        int[] tmpSlots = new int[params.size()];
+        for (int p = 0; p < params.size(); p++) {
+            tmpSlots[p] = cb.allocateLocal(TypeKind.from(params.get(p)));
+        }
+        emitLocalCreateBody(cb, createCand, params, tmpSlots);
+    }
+
+    private static void emitLocalCreateExplicit(CodeBuilder cb, Candidate createCand, int[] nextFresh) {
+        MethodTypeDesc factoryMtd = createCand.createInv.typeSymbol();
+        List<ClassDesc> params = factoryMtd.parameterList();
+        int[] tmpSlots = new int[params.size()];
+        int cur = nextFresh[0];
+        for (int p = 0; p < params.size(); p++) {
+            tmpSlots[p] = cur;
+            cur += isCat2(params.get(p)) ? 2 : 1;
+        }
+        nextFresh[0] = cur;
+        emitLocalCreateBody(cb, createCand, params, tmpSlots);
+    }
+
+    private static void emitLocalCreateBody(CodeBuilder cb, Candidate createCand, List<ClassDesc> params, int[] tmpSlots) {
+        for (int p = params.size() - 1; p >= 0; p--) {
+            cb.storeLocal(TypeKind.from(params.get(p)), tmpSlots[p]);
+        }
+
+        Label reuseLabel = cb.newLabel();
+        Label readyLabel = cb.newLabel();
+        cb.aload(createCand.arenaSlot);
+        cb.ifnonnull(reuseLabel);
+        cb.invokestatic(CD_ARENA, "acquirePooled", MTD_ACQUIRE_POOLED);
+        cb.astore(createCand.arenaSlot);
+        cb.goto_(readyLabel);
+        cb.labelBinding(reuseLabel);
+        cb.aload(createCand.arenaSlot);
+        cb.invokevirtual(CD_ARENA, "reset", MTD_RESET);
+        cb.labelBinding(readyLabel);
+
+        cb.aload(createCand.arenaSlot);
+        for (int p = 0; p < params.size(); p++) {
+            cb.loadLocal(TypeKind.from(params.get(p)), tmpSlots[p]);
+        }
+        cb.invokestatic(
+                ClassDesc.ofInternalName(createCand.owner),
+                createCand.createInv.name().stringValue(),
+                createCand.staticCreateMtd
+        );
+        cb.lstore(createCand.handleSlot);
+    }
+
+    private static void emitInstanceOpRewrite(CodeBuilder cb, Candidate invCand, InvokeInstruction inv) {
+        String sig = inv.name().stringValue() + inv.type().stringValue();
+        InstanceOp op = invCand.info.instanceOps().get(sig);
+        switch (op.kind()) {
+            case OFF_HEAP_BYTES -> {
+                cb.pop2();
+                cb.invokevirtual(CD_ARENA, "usedBytes", MTD_USED_BYTES);
+            }
+            case TO_STRING -> {
+                cb.pop2();
+                cb.ldc(simpleName(invCand.owner));
+                cb.invokestatic(CD_RUNTIME, "formatManaged", MTD_FORMAT_MANAGED);
+            }
+            case STATIC_BRIDGE -> cb.invokestatic(
+                    ClassDesc.ofInternalName(invCand.owner),
+                    inv.name().stringValue(),
+                    op.staticMtd()
+            );
+        }
+    }
+
+    private static void emitReleaseAll(CodeBuilder cb, List<Candidate> safeLocals) {
+        for (Candidate c : safeLocals) {
             Label skip = cb.newLabel();
             cb.aload(c.arenaSlot);
             cb.ifnull(skip);
@@ -860,6 +1402,7 @@ public final class GvmScopeOptimizer {
         Stats s = optimizeDirectories(dirs, verbose);
         System.out.println("GvmScopeOptimizer: scanned " + s.classesScanned() + " classes, optimized "
                 + s.classesOptimized() + " classes (" + s.localsScalarReplaced() + " local zero-GC pooled, "
-                + s.localsKeptAuto() + " escaping Arena.ofAuto())");
+                + s.localsKeptAuto() + " escaping Arena.ofAuto(), "
+                + s.helpersSynthesized() + " borrow-safe helpers synthesized)");
     }
 }
