@@ -722,12 +722,12 @@ class TestGVM(unittest.TestCase):
             self.assertIn("[Zero-GC .jless] Mixed Java + .jless Sample ready!", proc.stdout)
             self.assertIn("countDistinct               : 6", proc.stdout)
             self.assertIn("scoreBatch(100)             : 10650", proc.stdout)
-            self.assertIn("GenericArrayList<Long> test : 3010", proc.stdout)
-            self.assertIn("GenericLinkedList<Long> test: 10090", proc.stdout)
-            self.assertIn("GenericHashMap<L,L> test    : 2501", proc.stdout)
+            self.assertIn("ArrayList<Long> test        : 3010", proc.stdout)
+            self.assertIn("LinkedList<Long> test       : 10090", proc.stdout)
+            self.assertIn("HashMap<L,L> test           : 2501", proc.stdout)
             self.assertIn("RBTree.verifyTree(2,000)    : true", proc.stdout)
             self.assertIn(".jless JVM Heap = 0 B", proc.stdout)
-            stub = sample / "build" / "generated-stubs" / "com" / "example" / "zerogc" / "GenericHashMap.java"
+            stub = sample / "build" / "generated-stubs" / "com" / "example" / "zerogc" / "HashMap.java"
             self.assertTrue(stub.exists())
             self.assertIn("package com.example.zerogc;", stub.read_text(encoding="utf-8"))
         finally:

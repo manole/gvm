@@ -1,29 +1,25 @@
 package com.example.app;
 
+import com.example.zerogc.ArrayList;
 import com.example.zerogc.FastStats;
-import com.example.zerogc.GenericArrayList;
-import com.example.zerogc.GenericHashMap;
-import com.example.zerogc.GenericLinkedList;
+import com.example.zerogc.HashMap;
+import com.example.zerogc.LinkedList;
 import com.example.zerogc.RBTree;
 import gvm.runtime.GvmRuntime;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.LinkedList;
 import java.util.TreeMap;
 
 /**
  * Mixed Java + .jless application & CPU/Memory benchmark suite on OpenJDK 25 HotSpot.
  *
  * Compares user-defined zero-GC generic collections (.jless) against standard JDK GC collections:
- *   1. GenericArrayList<Point>  vs. java.util.ArrayList<Point>
- *   2. GenericLinkedList<Point> vs. java.util.LinkedList<Point>
- *   3. GenericHashMap<Long, Point> vs. java.util.HashMap<Long, Point>
- *   4. RBTree                   vs. java.util.TreeMap<Long, Long>
+ *   1. ArrayList.jless   vs. java.util.ArrayList<Point>
+ *   2. LinkedList.jless  vs. java.util.LinkedList<Point>
+ *   3. HashMap.jless     vs. java.util.HashMap<Long, Point>
+ *   4. RBTree.jless      vs. java.util.TreeMap<Long, Long>
  *   5. Combined Multi-Structure Pipeline (sustained CPU + GC pressure)
  */
 public class App {
@@ -47,11 +43,11 @@ public class App {
     // -----------------------------------------------------------------------
 
     private static long javaArrayListBench(long n) {
-        ArrayList<JavaPoint> items = new ArrayList<>();
+        java.util.ArrayList<JavaPoint> items = new java.util.ArrayList<>();
         for (long i = 0; i < n; i++) {
             items.add(new JavaPoint(i, i * 2 + 3));
         }
-        ArrayList<JavaPoint> rev = new ArrayList<>(items.size());
+        java.util.ArrayList<JavaPoint> rev = new java.util.ArrayList<>(items.size());
         for (int i = items.size() - 1; i >= 0; i--) {
             JavaPoint p = items.get(i);
             rev.add(new JavaPoint(p.x, p.y));
@@ -67,7 +63,7 @@ public class App {
     }
 
     private static long javaLinkedListBench(long n) {
-        LinkedList<JavaPoint> list = new LinkedList<>();
+        java.util.LinkedList<JavaPoint> list = new java.util.LinkedList<>();
         for (long i = 0; i < n; i++) {
             list.addFirst(new JavaPoint(i, i * 3 + 1));
         }
@@ -85,7 +81,7 @@ public class App {
     }
 
     private static long javaHashMapBench(long n, long lookups) {
-        HashMap<Long, JavaPoint> map = new HashMap<>((int) (n * 2));
+        java.util.HashMap<Long, JavaPoint> map = new java.util.HashMap<>((int) (n * 2));
         for (long i = 0; i < n; i++) {
             long k = (i * 2654435761L) % 1000000007L;
             map.put(k, new JavaPoint(k, k * 2 + 1));
@@ -263,14 +259,14 @@ public class App {
         System.out.println("filterPositive              : " + Arrays.toString(FastStats.filterPositive(raw)));
         System.out.println("countDistinct               : " + FastStats.countDistinct(raw));
         System.out.println("scoreBatch(100)             : " + FastStats.scoreBatch(100, 3, 10));
-        System.out.println("GenericArrayList<Long> test : " + GenericArrayList.testGenericPrimitives());
-        System.out.println("GenericLinkedList<Long> test: " + GenericLinkedList.testGenericLongList(10));
-        System.out.println("GenericHashMap<L,L> test    : " + GenericHashMap.testGenericLongMap());
+        System.out.println("ArrayList<Long> test        : " + ArrayList.testGenericPrimitives());
+        System.out.println("LinkedList<Long> test       : " + LinkedList.testGenericLongList(10));
+        System.out.println("HashMap<L,L> test           : " + HashMap.testGenericLongMap());
         System.out.println("RBTree.verifyTree(2,000)    : " + RBTree.verifyTree(2_000));
 
-        if (GenericArrayList.testGenericPrimitives() != 3010
-                || GenericLinkedList.testGenericLongList(10) != 10090
-                || GenericHashMap.testGenericLongMap() != 2501
+        if (ArrayList.testGenericPrimitives() != 3010
+                || LinkedList.testGenericLongList(10) != 10090
+                || HashMap.testGenericLongMap() != 2501
                 || !RBTree.verifyTree(2_000)) {
             throw new AssertionError("Generic sanity check failed!");
         }
@@ -278,22 +274,22 @@ public class App {
         // 2. Complex CPU & Memory Benchmarks across all 4 structures + Combined Pipeline
         long arrN = 100_000;
         printSuite(
-                "1. Generic ArrayList<Point> (N=100,000 | build + generic reverse + transform | 20 iters)",
-                measure("GenericArrayList.jless", 15, 20, true, () -> GenericArrayList.benchmarkPointArray(arrN)),
+                "1. ArrayList<Point> (N=100,000 | build + generic reverse + transform | 20 iters)",
+                measure("ArrayList.jless", 15, 20, true, () -> ArrayList.benchmarkPointArray(arrN)),
                 measure("java.util.ArrayList<Point>", 15, 20, false, () -> javaArrayListBench(arrN))
         );
 
         long llN = 100_000;
         printSuite(
-                "2. Generic LinkedList<Point> (N=100,000 | prepend + traverse + mutate | 20 iters)",
-                measure("GenericLinkedList.jless", 15, 20, true, () -> GenericLinkedList.benchmarkPointLinkedList(llN)),
+                "2. LinkedList<Point> (N=100,000 | prepend + traverse + mutate | 20 iters)",
+                measure("LinkedList.jless", 15, 20, true, () -> LinkedList.benchmarkPointLinkedList(llN)),
                 measure("java.util.LinkedList<Point>", 15, 20, false, () -> javaLinkedListBench(llN))
         );
 
         long hmN = 50_000;
         printSuite(
-                "3. Generic HashMap<Long, Point> (N=50,000 | insert + update + delete + 50k gets | 20 iters)",
-                measure("GenericHashMap.jless", 12, 20, true, () -> GenericHashMap.benchmarkPointHashMap(hmN, hmN)),
+                "3. HashMap<Long, Point> (N=50,000 | insert + update + delete + 50k gets | 20 iters)",
+                measure("HashMap.jless", 12, 20, true, () -> HashMap.benchmarkPointHashMap(hmN, hmN)),
                 measure("java.util.HashMap<L,Point>", 12, 20, false, () -> javaHashMapBench(hmN, hmN))
         );
 
@@ -312,9 +308,9 @@ public class App {
         printSuite(
                 "5. Combined Pipeline (ArrayList + LinkedList + HashMap + RBTree | 15 iters)",
                 measure("All .jless (Zero-GC)", 6, 15, true, () ->
-                        GenericArrayList.benchmarkPointArray(pipeArr)
-                                + GenericLinkedList.benchmarkPointLinkedList(pipeLl)
-                                + GenericHashMap.benchmarkPointHashMap(pipeHm, pipeHm)
+                        ArrayList.benchmarkPointArray(pipeArr)
+                                + LinkedList.benchmarkPointLinkedList(pipeLl)
+                                + HashMap.benchmarkPointHashMap(pipeHm, pipeHm)
                                 + RBTree.buildAndQueryChecksum(pipeRb, pipeRb)),
                 measure("All JDK Collections (GC)", 6, 15, false, () ->
                         javaArrayListBench(pipeArr)

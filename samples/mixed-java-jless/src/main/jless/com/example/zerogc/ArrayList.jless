@@ -5,7 +5,7 @@ import java.util.ArrayList;
 // User-defined zero-GC generic ArrayList utilities, Box<T>, Pair<A, B>, and generic methods.
 // All generic classes and methods are monomorphized at compile time into flat inline layouts.
 
-public class GenericArrayList {
+public class ArrayList {
     static class Point {
         long x;
         long y;

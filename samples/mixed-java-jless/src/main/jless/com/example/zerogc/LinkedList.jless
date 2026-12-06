@@ -5,7 +5,7 @@ import java.util.ArrayList;
 // User-defined zero-GC generic LinkedList backed by a contiguous ArrayList<ListNode<T>> arena.
 // ListNode<Point> is monomorphized into a 24-byte inline struct (Point@0: 16B, next@16: 8B).
 
-public class GenericLinkedList {
+public class LinkedList {
     static class Point {
         long x;
         long y;

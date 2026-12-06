@@ -6,7 +6,7 @@ import java.util.ArrayList;
 // MapSlot<Long, Point> compiles to a flat 32-byte inline struct: [state:8][key:8][Point.x:8][Point.y:8]
 // with zero heap pointers, zero boxing, and O(1) RESET teardown.
 
-public class GenericHashMap {
+public class HashMap {
     static class Point {
         long x;
         long y;

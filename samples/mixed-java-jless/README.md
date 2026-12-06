@@ -13,9 +13,9 @@ samples/mixed-java-jless/
 └── src/main/
     ├── jless/com/example/zerogc/
     │   ├── FastStats.jless         # Zero-GC ArrayList, HashMap, String & sealed interface kernel
-    │   ├── GenericArrayList.jless  # User-defined generics: Box<T>, Pair<A,B>, <T> reverse/wrapFirst
-    │   ├── GenericLinkedList.jless # User-defined generic LinkedList on ListNode<T> arena
-    │   ├── GenericHashMap.jless    # User-defined generic open-addressed HashMap on MapSlot<K,V>
+    │   ├── ArrayList.jless         # User-defined generics: Box<T>, Pair<A,B>, <T> reverse/wrapFirst
+    │   ├── LinkedList.jless        # User-defined generic LinkedList on ListNode<T> arena
+    │   ├── HashMap.jless           # User-defined generic open-addressed HashMap on MapSlot<K,V>
     │   └── RBTree.jless            # Zero-GC Red-Black Tree (0 B JVM heap alloc)
     └── java/com/example/app/
         └── App.java                # Regular Java app + CPU/memory benchmarks vs. JDK collections
