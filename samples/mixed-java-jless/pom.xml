@@ -35,10 +35,10 @@
                                 <argument>
                                     mkdir -p target/jless-compiler target/classes target/generated-stubs &amp;&amp;
                                     java -m jdk.compiler/com.sun.tools.javac.Main -d target/jless-compiler
-                                        ${gvm.repo.root}/gvm/runtime/GvmRuntime.java
+                                        ${gvm.repo.root}/gvm/runtime/*.java
                                         ${gvm.repo.root}/gvm/compiler/*.java &amp;&amp;
                                     mkdir -p target/classes/gvm/runtime &amp;&amp;
-                                    cp target/jless-compiler/gvm/runtime/GvmRuntime.class target/classes/gvm/runtime/ &amp;&amp;
+                                    cp target/jless-compiler/gvm/runtime/*.class target/classes/gvm/runtime/ &amp;&amp;
                                     java -cp target/jless-compiler gvm.compiler.JlessCompiler
                                         src/main/jless -d target/classes --emit-stubs target/generated-stubs
                                 </argument>

@@ -28,6 +28,8 @@ public final class Codegen {
             int index,
             String name,
             int numRegions,
+            int arenaRegion,
+            String arenaParamName,
             List<ValueType> paramTypes,
             List<ValueType> returnTypes,
             int outRegion,
@@ -227,35 +229,57 @@ public final class Codegen {
 
         for (int fi = 0; fi < items.size(); fi++) {
             WorkItem it = items.get(fi);
+            int arenaRegion = -1;
+            String arenaParamName = null;
             List<ParamAst> allParams = new ArrayList<>();
-            if (it.isInstance()) allParams.add(new ParamAst("this", new TypeAst(it.ownerClass(), List.of(), false)));
-            allParams.addAll(it.params());
+            if (it.isInstance()) {
+                allParams.add(new ParamAst("this", new TypeAst(it.ownerClass(), List.of(), false)));
+                allParams.addAll(it.params());
+            } else if (!it.params().isEmpty() && it.params().get(0).typ().name().equals("GvmArena")) {
+                arenaRegion = 0;
+                arenaParamName = it.params().get(0).name();
+                allParams.addAll(it.params().subList(1, it.params().size()));
+            } else {
+                allParams.addAll(it.params());
+            }
 
-            int nextR = 0;
+            int nextR = arenaRegion >= 0 ? 1 : 0;
             List<ValueType> paramTypes = new ArrayList<>();
             for (ParamAst p : allParams) {
-                ValueType vt = resolveType(p.typ(), nextR, false);
-                if (vt.isRef()) nextR++;
+                int bindR = arenaRegion >= 0 ? arenaRegion : nextR;
+                ValueType vt = resolveType(p.typ(), bindR, false);
+                if (vt.isRef() && arenaRegion < 0) nextR++;
                 paramTypes.add(vt);
             }
 
             int outRegion = -1;
             List<ValueType> retTypes = new ArrayList<>();
             if (!it.retType().name().equals("void")) {
-                ValueType rt = resolveType(it.retType(), nextR, false);
+                int bindOut = arenaRegion >= 0 ? arenaRegion : nextR;
+                ValueType rt = resolveType(it.retType(), bindOut, false);
                 if (rt.isRef()) {
-                    outRegion = nextR++;
+                    if (arenaRegion >= 0) {
+                        outRegion = arenaRegion;
+                    } else {
+                        outRegion = nextR++;
+                    }
                     rt = rt.withRegion(outRegion);
                 }
                 retTypes.add(rt);
             }
 
-            int numScratch = Math.max(0, Bytecode.NUM_DATA_STACKS - nextR);
+            // Dynamic scratch region sizing: scale up to NUM_DATA_STACKS (32) when a function opens many lists
+            int neededLists = countListAllocs(it.body());
+            int desiredScratch = Math.max(4, neededLists + 4);
+            int numScratch = Math.min(Math.max(0, Bytecode.NUM_DATA_STACKS - nextR), desiredScratch);
             List<Integer> scratchRegions = new ArrayList<>();
             for (int r = nextR; r < nextR + numScratch; r++) scratchRegions.add(r);
             int totalRegions = nextR + numScratch;
 
-            funcSigs.put(it.mangledName(), new FuncSig(fi, it.mangledName(), totalRegions, paramTypes, retTypes, outRegion, scratchRegions));
+            funcSigs.put(it.mangledName(), new FuncSig(
+                    fi, it.mangledName(), totalRegions, arenaRegion, arenaParamName,
+                    paramTypes, retTypes, outRegion, scratchRegions
+            ));
         }
 
         // Pass 3: compile function bodies
@@ -270,6 +294,28 @@ public final class Codegen {
         Module mod = new Module(structs, unions, stringPool, functions, entryIdx);
         Verifier.verifyModule(mod);
         return mod;
+    }
+
+    private int countListAllocs(List<Stmt> stmts) {
+        int count = 0;
+        for (Stmt s : stmts) {
+            if (s instanceof VarDeclStmt v && v.init() instanceof NewExpr ne && ne.typ().isList()) {
+                count++;
+            } else if (s instanceof IfStmt ifs) {
+                count += countListAllocs(ifs.thenBody()) + countListAllocs(ifs.elseBody());
+            } else if (s instanceof ForStmt fs) {
+                count += countListAllocs(fs.body());
+            } else if (s instanceof ForEachStmt fe) {
+                count += countListAllocs(fe.body());
+            } else if (s instanceof WhileStmt ws) {
+                count += countListAllocs(ws.body());
+            } else if (s instanceof SwitchStmt sw) {
+                for (SwitchCase c : sw.cases()) count += countListAllocs(c.body());
+            } else if (s instanceof TryFinallyStmt tf) {
+                count += countListAllocs(tf.tryBody()) + countListAllocs(tf.finallyBody());
+            }
+        }
+        return count;
     }
 
     // -----------------------------------------------------------------------
@@ -332,11 +378,22 @@ public final class Codegen {
             this.returnedVars = findReturnedVars(item.body());
 
             List<ParamAst> allParams = new ArrayList<>();
-            if (item.isInstance()) allParams.add(new ParamAst("this", new TypeAst(item.ownerClass(), List.of(), false)));
-            allParams.addAll(item.params());
+            if (item.isInstance()) {
+                allParams.add(new ParamAst("this", new TypeAst(item.ownerClass(), List.of(), false)));
+                allParams.addAll(item.params());
+            } else if (sig.arenaRegion() >= 0) {
+                allParams.addAll(item.params().subList(1, item.params().size()));
+            } else {
+                allParams.addAll(item.params());
+            }
             for (int i = 0; i < allParams.size(); i++) {
                 ValueType pt = sig.paramTypes().get(i);
-                scopes.get(0).put(allParams.get(i).name(), new VarInfo(allParams.get(i).name(), i, pt, 0, pt.isRef() ? pt.region() : -1));
+                VarInfo vi = new VarInfo(allParams.get(i).name(), i, pt, 0, pt.isRef() ? pt.region() : -1);
+                if (pt.isRefVec()) {
+                    vi.vecElemKind = pt.elemKind() == TypeKind.VEC ? TypeKind.STRUCT : pt.elemKind();
+                    vi.vecStructIdx = pt.structIdx();
+                }
+                scopes.get(0).put(allParams.get(i).name(), vi);
             }
         }
 
@@ -409,7 +466,7 @@ public final class Codegen {
         }
 
         private void ensureMarked(int r) {
-            if (r == sig.outRegion()) return;
+            if (r == sig.outRegion() || r == sig.arenaRegion()) return;
             List<Integer> curMarks = scopeMarks.get(scopeMarks.size() - 1);
             if (!curMarks.contains(r)) {
                 emit(Op.MARK, r);
@@ -506,7 +563,7 @@ public final class Codegen {
                     throw new CompileException("Method '" + sig.name() + "' missing return statement");
                 }
             }
-            return new FunctionDef(sig.name(), sig.numRegions(), sig.paramTypes(), sig.returnTypes(), localTypes, code);
+            return new FunctionDef(sig.name(), sig.numRegions(), sig.arenaRegion(), sig.paramTypes(), sig.returnTypes(), localTypes, code);
         }
 
         private void compileStmt(Stmt stmt) {
@@ -558,9 +615,18 @@ public final class Codegen {
                 if (listType == null || listType.typeArgs().isEmpty()) {
                     throw new CompileException("Line " + stmt.line() + ": cannot infer ArrayList element type");
                 }
+                boolean explicitArena = sig.arenaRegion() >= 0
+                        && ne.args().size() == 1
+                        && ne.args().get(0) instanceof IdentExpr aid
+                        && aid.name().equals(sig.arenaParamName());
                 boolean useOut = returnedVars.contains(name) && sig.outRegion() >= 0 && !openVecRegions.contains(sig.outRegion()) && depth == 0;
                 int r;
-                if (useOut) {
+                if (explicitArena) {
+                    if (openVecRegions.contains(sig.arenaRegion())) {
+                        throw new CompileException("Line " + stmt.line() + ": GvmArena already has an open ArrayList");
+                    }
+                    r = sig.arenaRegion();
+                } else if (useOut) {
                     r = sig.outRegion();
                 } else {
                     r = pickFreeScratchRegion(stmt.line(), null);
@@ -1261,12 +1327,22 @@ public final class Codegen {
                 return emitInvoke(callee, argTypes, expr.line(), targetR, avoid);
             }
 
-            // ArrayList.add(val) on open Data Stack tip
+            // ArrayList.add(val) on open Data Stack tip (or resumed GvmArena tip)
             if (expr.method().equals("add") && expr.target() instanceof IdentExpr id) {
                 VarInfo var = lookupOptional(id.name());
                 if (var != null && var.vtype.isRefVec()) {
+                    boolean resumedArena = false;
                     if (!var.isOpenVec) {
-                        throw new CompileException("Line " + expr.line() + ": cannot add to '" + var.name + "'—ArrayList does not own an open Data Stack tip");
+                        if (sig.arenaRegion() >= 0 && var.region == sig.arenaRegion() && !openVecRegions.contains(var.region)) {
+                            emit(Op.LOAD_LOCAL, var.localIdx);
+                            if (var.vecElemKind == TypeKind.I64) emit(Op.VEC_RESUME_I64, var.region);
+                            else if (var.vecElemKind == TypeKind.F64) emit(Op.VEC_RESUME_F64, var.region);
+                            else emit(Op.VEC_RESUME_STRUCT, var.region, var.vecStructIdx);
+                            openVecRegions.add(var.region);
+                            resumedArena = true;
+                        } else {
+                            throw new CompileException("Line " + expr.line() + ": cannot add to '" + var.name + "'—ArrayList does not own an open Data Stack tip");
+                        }
                     }
                     Expr arg = expr.args().get(0);
                     if (var.vecElemKind == TypeKind.I64) {
@@ -1290,6 +1366,10 @@ public final class Codegen {
                         emit(Op.VEC_PUSH_STRUCT, var.region, var.vecStructIdx);
                         emit(Op.RESET, tmpR);
                         regionMarkDepth[tmpR]--;
+                    }
+                    if (resumedArena) {
+                        emit(Op.VEC_CLOSE, var.region);
+                        openVecRegions.remove(var.region);
                     }
                     return ValueType.voidType();
                 }

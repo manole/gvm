@@ -5,6 +5,7 @@ import com.example.zerogc.FastStats;
 import com.example.zerogc.HashMap;
 import com.example.zerogc.LinkedList;
 import com.example.zerogc.RBTree;
+import gvm.runtime.GvmArena;
 import gvm.runtime.GvmRuntime;
 
 import java.lang.management.GarbageCollectorMXBean;
@@ -260,15 +261,68 @@ public class App {
         System.out.println("countDistinct               : " + FastStats.countDistinct(raw));
         System.out.println("scoreBatch(100)             : " + FastStats.scoreBatch(100, 3, 10));
         System.out.println("ArrayList<Long> test        : " + ArrayList.testGenericPrimitives());
+        System.out.println("12-stack dynamic pool test  : " + ArrayList.partitionTwelveBuckets(12_000));
         System.out.println("LinkedList<Long> test       : " + LinkedList.testGenericLongList(10));
         System.out.println("HashMap<L,L> test           : " + HashMap.testGenericLongMap());
         System.out.println("RBTree.verifyTree(2,000)    : " + RBTree.verifyTree(2_000));
 
         if (ArrayList.testGenericPrimitives() != 3010
+                || ArrayList.partitionTwelveBuckets(12_000) != 12_000
                 || LinkedList.testGenericLongList(10) != 10090
                 || HashMap.testGenericLongMap() != 2501
                 || !RBTree.verifyTree(2_000)) {
             throw new AssertionError("Generic sanity check failed!");
+        }
+
+        // 1b. First-class AutoCloseable GvmArena stateful cross-call & safety checks
+        long escapedTree;
+        try (GvmArena treeArena = GvmArena.open();
+             GvmArena mapArena = GvmArena.open()) {
+            escapedTree = RBTree.create(treeArena);
+            long root = -1;
+            for (long i = 0; i < 1_000; i++) {
+                long k = (i * 2654435761L) % 1000000007L;
+                root = RBTree.insert(treeArena, escapedTree, root, k, k * 3L + 7L);
+            }
+            boolean arenaTreeOk = RBTree.verify(treeArena, escapedTree, root);
+            long probeKey = (500L * 2654435761L) % 1000000007L;
+            long foundVal = RBTree.lookup(treeArena, escapedTree, root, probeKey);
+
+            long mapHandle = HashMap.create(mapArena, 2_048);
+            HashMap.put(mapArena, mapHandle, 42L, 100L, 250L);
+            long sum42 = HashMap.getSum(mapArena, mapHandle, 42L);
+            HashMap.remove(mapArena, mapHandle, 42L);
+            long mapSzAfter = HashMap.size(mapArena, mapHandle);
+
+            // Cross-arena handle mismatch must throw IllegalArgumentException
+            boolean rejectedCrossArena = false;
+            try {
+                RBTree.lookup(mapArena, escapedTree, root, probeKey);
+            } catch (IllegalArgumentException ex) {
+                rejectedCrossArena = true;
+            }
+
+            System.out.println("GvmArena stateful RBTree    : valid=" + arenaTreeOk + ", lookup=" + foundVal
+                    + ", arenaUsed=" + treeArena.usedBytes() + "B");
+            System.out.println("GvmArena stateful HashMap   : sum(42)=" + sum42 + ", sizeAfterRemove=" + mapSzAfter);
+            System.out.println("GvmArena cross-arena guard  : " + rejectedCrossArena);
+            if (!arenaTreeOk || foundVal != probeKey * 3L + 7L || sum42 != 350 || mapSzAfter != 0 || !rejectedCrossArena) {
+                throw new AssertionError("GvmArena stateful check failed!");
+            }
+        }
+        // Use-after-close must throw IllegalStateException
+        GvmArena closedArena = GvmArena.open(4096);
+        long hClosed = RBTree.create(closedArena);
+        closedArena.close();
+        boolean rejectedUseAfterClose = false;
+        try {
+            RBTree.lookup(closedArena, hClosed, 0, 1);
+        } catch (IllegalStateException ex) {
+            rejectedUseAfterClose = true;
+        }
+        System.out.println("GvmArena use-after-close    : " + rejectedUseAfterClose);
+        if (!rejectedUseAfterClose) {
+            throw new AssertionError("Expected IllegalStateException on closed GvmArena!");
         }
 
         // 2. Complex CPU & Memory Benchmarks across all 4 structures + Combined Pipeline
@@ -317,6 +371,30 @@ public class App {
                                 + javaLinkedListBench(pipeLl)
                                 + javaHashMapBench(pipeHm, pipeHm)
                                 + javaTreeMapBench(pipeRb, pipeRb))
+        );
+
+        // 6. Stateful Cross-Call GvmArena Benchmark (regular Java driving 50k insert + 50k lookup calls!)
+        long arenaN = 50_000;
+        printSuite(
+                "6. Stateful GvmArena RBTree (50,000 individual Java->.jless inserts + 50,000 lookups | 10 iters)",
+                measure("GvmArena RBTree (Zero-GC)", 4, 10, true, () -> {
+                    try (GvmArena arena = GvmArena.open()) {
+                        long tree = RBTree.create(arena);
+                        long root = -1;
+                        for (long i = 0; i < arenaN; i++) {
+                            long k = (i * 2654435761L) % 1000000007L;
+                            root = RBTree.insert(arena, tree, root, k, k * 3L + 7L);
+                        }
+                        long checksum = 0;
+                        for (long j = 0; j < arenaN; j++) {
+                            long q = (j * 2654435761L) % 1000000007L;
+                            long v = RBTree.lookup(arena, tree, root, q);
+                            if (v >= 0) checksum += v;
+                        }
+                        return checksum;
+                    }
+                }),
+                measure("java.util.TreeMap<L,L>", 4, 10, false, () -> javaTreeMapBench(arenaN, arenaN))
         );
     }
 }

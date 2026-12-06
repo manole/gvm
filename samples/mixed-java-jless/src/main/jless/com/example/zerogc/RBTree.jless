@@ -191,6 +191,31 @@ public class RBTree {
         return new VerifyResult(leftRes.blackHeight, true);
     }
 
+    // --- First-class long-lived GvmArena API (stateful across calls from regular Java) ---
+
+    public static ArrayList<RBNode> create(GvmArena arena) {
+        ArrayList<RBNode> nodes = new ArrayList<>(arena);
+        return nodes;
+    }
+
+    public static long insert(GvmArena arena, ArrayList<RBNode> nodes, long root, long key, long val) {
+        long idx = nodes.size();
+        nodes.add(new RBNode(key, val, 1, -1, -1, -1));
+        return linkAndFix(nodes, root, idx);
+    }
+
+    public static long lookup(GvmArena arena, ArrayList<RBNode> nodes, long root, long key) {
+        return searchVal(nodes, root, key);
+    }
+
+    public static boolean verify(GvmArena arena, ArrayList<RBNode> nodes, long root) {
+        if (root < 0) {
+            return true;
+        }
+        VerifyResult vr = verifyRB(nodes, root, -1, 1000000008L);
+        return nodes.get(root).color == 0 && vr.valid;
+    }
+
     public static boolean verifyTree(long n) {
         ArrayList<RBNode> nodes = new ArrayList<>();
         long root = -1;

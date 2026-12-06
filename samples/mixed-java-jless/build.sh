@@ -11,10 +11,11 @@ STUBS_OUT="$BUILD_DIR/generated-stubs"
 rm -rf "$BUILD_DIR"
 mkdir -p "$COMPILER_OUT" "$CLASSES_OUT" "$STUBS_OUT"
 
-echo "[1/4] Building GvmRuntime + pure-Java JlessCompiler"
+echo "[1/4] Building GvmRuntime + GvmArena + pure-Java JlessCompiler"
 java -m jdk.compiler/com.sun.tools.javac.Main \
     -d "$COMPILER_OUT" \
     "$ROOT_DIR/gvm/runtime/GvmRuntime.java" \
+    "$ROOT_DIR/gvm/runtime/GvmArena.java" \
     "$ROOT_DIR/gvm/compiler/Bytecode.java" \
     "$ROOT_DIR/gvm/compiler/Verifier.java" \
     "$ROOT_DIR/gvm/compiler/Parser.java" \
@@ -23,9 +24,9 @@ java -m jdk.compiler/com.sun.tools.javac.Main \
     "$ROOT_DIR/gvm/compiler/JvmClassEmitter.java" \
     "$ROOT_DIR/gvm/compiler/JlessCompiler.java"
 
-# Copy runtime class into app output classes (just like a runtime dependency)
+# Copy runtime classes into app output classes (just like a runtime dependency)
 mkdir -p "$CLASSES_OUT/gvm/runtime"
-cp "$COMPILER_OUT/gvm/runtime/GvmRuntime.class" "$CLASSES_OUT/gvm/runtime/"
+cp "$COMPILER_OUT/gvm/runtime/"*.class "$CLASSES_OUT/gvm/runtime/"
 
 echo "[2/4] Compiling src/main/jless/**/*.jless -> build/classes (+ IDE Java stubs)"
 java -cp "$COMPILER_OUT" gvm.compiler.JlessCompiler \

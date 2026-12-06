@@ -20,7 +20,7 @@ val jlessStubsDir = layout.buildDirectory.dir("generated/sources/jless-stubs")
 // 1. Compile GvmRuntime + pure-Java JlessCompiler from the parent GVM repo
 val buildJlessCompiler by tasks.registering(JavaCompile::class) {
     source = fileTree(File(repoRoot, "gvm")) {
-        include("runtime/GvmRuntime.java", "compiler/*.java")
+        include("runtime/*.java", "compiler/*.java")
     }
     classpath = files()
     destinationDirectory.set(compilerClassesDir)

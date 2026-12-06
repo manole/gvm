@@ -8,11 +8,16 @@ import java.nio.charset.StandardCharsets;
 /**
  * Zero-GC off-heap Data Stack runtime for GVM-compiled .jless classes running on HotSpot JVM.
  *
- * Each thread owns 8 contiguous off-heap MemorySegment Data Stacks (64 MiB each) invisible to
- * the JVM garbage collector. All hot-path operations allocate zero Java heap objects.
+ * Supports:
+ * - Dynamic scratch stack pool: up to 32 lazily-allocated transient Data Stacks (S0..S31) per thread
+ * - Dynamic first-class GvmArena slots: up to 221 simultaneously live long-lived arenas (S32..S252)
+ * - Shared static read-only segment (0xFE) for interned String literals
+ * - Zero Java heap allocations on all hot-path operations
  */
 public final class GvmRuntime {
-    public static final int NUM_DATA_STACKS = 8;
+    public static final int NUM_SCRATCH_STACKS = 32;
+    public static final int ARENA_STACK_BASE = 32;
+    public static final int MAX_DATA_STACKS = 253; // 0..31 scratch, 32..252 GvmArena, 0xFE = static
     public static final int STATIC_STACK_ID = 0xFE;
     public static final long DEFAULT_STACK_BYTES = 64L * 1024L * 1024L;
     private static final long OFFSET_MASK = 0x00FFFFFFFFFFFFFFL;
@@ -31,14 +36,16 @@ public final class GvmRuntime {
     private static final ThreadLocal<GvmRuntime> THREAD_RT = ThreadLocal.withInitial(GvmRuntime::new);
 
     public final Arena arena;
-    public final long stackBytes;
+    public final long defaultStackBytes;
     public final MemorySegment[] stacks;
+    public final long[] stackCapacities;
     public final long[] sp;
     public final long[] peak;
     public final long[][] marks;
     public final int[] markTop;
     public final long[] openVecHdr;
     public final long[] openVecLen;
+    private final boolean[] arenaSlotUsed;
     public long bumpAllocs;
     public long resets;
 
@@ -48,17 +55,66 @@ public final class GvmRuntime {
 
     public GvmRuntime(long stackBytes) {
         this.arena = Arena.ofConfined();
-        this.stackBytes = stackBytes;
-        this.stacks = new MemorySegment[NUM_DATA_STACKS];
-        this.sp = new long[NUM_DATA_STACKS];
-        this.peak = new long[NUM_DATA_STACKS];
-        this.marks = new long[NUM_DATA_STACKS][256];
-        this.markTop = new int[NUM_DATA_STACKS];
-        this.openVecHdr = new long[NUM_DATA_STACKS];
-        this.openVecLen = new long[NUM_DATA_STACKS];
-        for (int i = 0; i < NUM_DATA_STACKS; i++) {
-            this.stacks[i] = arena.allocate(stackBytes, 8);
+        this.defaultStackBytes = stackBytes;
+        this.stacks = new MemorySegment[MAX_DATA_STACKS];
+        this.stackCapacities = new long[MAX_DATA_STACKS];
+        this.sp = new long[MAX_DATA_STACKS];
+        this.peak = new long[MAX_DATA_STACKS];
+        this.marks = new long[MAX_DATA_STACKS][];
+        this.markTop = new int[MAX_DATA_STACKS];
+        this.openVecHdr = new long[MAX_DATA_STACKS];
+        this.openVecLen = new long[MAX_DATA_STACKS];
+        this.arenaSlotUsed = new boolean[MAX_DATA_STACKS];
+        // Pre-allocate first 4 scratch stacks for zero lazy-init cost on common hot paths
+        for (int i = 0; i < 4; i++) {
+            ensureScratchStack(i);
         }
+    }
+
+    private MemorySegment ensureScratchStack(int sid) {
+        MemorySegment seg = stacks[sid];
+        if (seg == null) {
+            if (sid >= ARENA_STACK_BASE) {
+                throw new IllegalStateException("GvmArena slot S" + sid + " is not attached or has been closed");
+            }
+            seg = arena.allocate(defaultStackBytes, 8);
+            stacks[sid] = seg;
+            stackCapacities[sid] = defaultStackBytes;
+            marks[sid] = new long[256];
+            openVecHdr[sid] = -1L;
+        }
+        return seg;
+    }
+
+    int attachArena(MemorySegment seg, long byteSize) {
+        for (int sid = ARENA_STACK_BASE; sid < MAX_DATA_STACKS; sid++) {
+            if (!arenaSlotUsed[sid]) {
+                arenaSlotUsed[sid] = true;
+                stacks[sid] = seg;
+                stackCapacities[sid] = byteSize;
+                sp[sid] = 0L;
+                peak[sid] = 0L;
+                if (marks[sid] == null) {
+                    marks[sid] = new long[64];
+                }
+                markTop[sid] = 0;
+                openVecHdr[sid] = -1L;
+                openVecLen[sid] = 0L;
+                return sid;
+            }
+        }
+        throw new IllegalStateException("Exceeded maximum live GvmArenas per thread (" + (MAX_DATA_STACKS - ARENA_STACK_BASE) + ")");
+    }
+
+    void detachArena(int sid) {
+        arenaSlotUsed[sid] = false;
+        stacks[sid] = null;
+        stackCapacities[sid] = 0L;
+        sp[sid] = 0L;
+        peak[sid] = 0L;
+        markTop[sid] = 0;
+        openVecHdr[sid] = -1L;
+        openVecLen[sid] = 0L;
     }
 
     public static GvmRuntime current() {
@@ -68,14 +124,14 @@ public final class GvmRuntime {
     public void resetStats() {
         this.bumpAllocs = 0;
         this.resets = 0;
-        for (int i = 0; i < NUM_DATA_STACKS; i++) {
+        for (int i = 0; i < NUM_SCRATCH_STACKS; i++) {
             this.peak[i] = this.sp[i];
         }
     }
 
     public long totalPeakBytes() {
         long sum = 0;
-        for (int i = 0; i < NUM_DATA_STACKS; i++) {
+        for (int i = 0; i < NUM_SCRATCH_STACKS; i++) {
             sum += peak[i];
         }
         return sum;
@@ -83,7 +139,7 @@ public final class GvmRuntime {
 
     public long totalFinalBytes() {
         long sum = 0;
-        for (int i = 0; i < NUM_DATA_STACKS; i++) {
+        for (int i = 0; i < NUM_SCRATCH_STACKS; i++) {
             sum += sp[i];
         }
         return sum;
@@ -105,11 +161,14 @@ public final class GvmRuntime {
     }
 
     private static long bump(int sid, long nbytes, GvmRuntime rt) {
+        if (rt.stacks[sid] == null) {
+            rt.ensureScratchStack(sid);
+        }
         long aligned = (nbytes + 7L) & ~7L;
         long off = rt.sp[sid];
         long next = off + aligned;
-        if (next > rt.stackBytes) {
-            throw new RuntimeException("DataStack S" + sid + " overflow (" + next + ")");
+        if (next > rt.stackCapacities[sid]) {
+            throw new RuntimeException("DataStack S" + sid + " overflow (" + next + " > " + rt.stackCapacities[sid] + ")");
         }
         rt.sp[sid] = next;
         if (next > rt.peak[sid]) {
@@ -124,6 +183,9 @@ public final class GvmRuntime {
     // -----------------------------------------------------------------------
 
     public static void mark(int sid, GvmRuntime rt) {
+        if (rt.stacks[sid] == null) {
+            rt.ensureScratchStack(sid);
+        }
         int top = rt.markTop[sid];
         long[] m = rt.marks[sid];
         if (top == m.length) {
@@ -185,11 +247,19 @@ public final class GvmRuntime {
         long dstOff = dstRef & OFFSET_MASK;
         int srcSid = (int) (srcRef >>> 56);
         long srcOff = srcRef & OFFSET_MASK;
-        MemorySegment.copy(rt.stacks[srcSid], srcOff, rt.stacks[dstSid], dstOff, byteSize);
+        MemorySegment srcSeg = rt.stacks[srcSid];
+        MemorySegment dstSeg = rt.stacks[dstSid];
+        if (byteSize <= 64) {
+            for (long p = 0; p < byteSize; p += 8L) {
+                dstSeg.set(LONG_LE, dstOff + p, srcSeg.get(LONG_LE, srcOff + p));
+            }
+        } else {
+            MemorySegment.copy(srcSeg, srcOff, dstSeg, dstOff, byteSize);
+        }
     }
 
     // -----------------------------------------------------------------------
-    // Live Open Vectors (ArrayList<T>)
+    // Live Open Vectors (ArrayList<T>) + Arena Tip Resumption
     // -----------------------------------------------------------------------
 
     public static long vecOpen(int sid, GvmRuntime rt) {
@@ -198,6 +268,24 @@ public final class GvmRuntime {
         rt.openVecHdr[sid] = hdrOff;
         rt.openVecLen[sid] = 0L;
         return ((long) sid << 56) | hdrOff;
+    }
+
+    public static void vecResume(long vecRef, int sid, int elemSize, GvmRuntime rt) {
+        int refSid = (int) (vecRef >>> 56);
+        if (refSid != sid) {
+            throw new IllegalStateException("Cannot resume ArrayList: handle stack S" + refSid + " != S" + sid);
+        }
+        long hdrOff = vecRef & OFFSET_MASK;
+        MemorySegment seg = rt.stacks[sid];
+        long len = seg.get(LONG_LE, hdrOff);
+        long expectedTip = hdrOff + 8L + len * elemSize;
+        if (rt.sp[sid] != expectedTip) {
+            throw new IllegalStateException(
+                    "Cannot append to ArrayList on S" + sid + ": container is no longer at active DataStack tip"
+            );
+        }
+        rt.openVecHdr[sid] = hdrOff;
+        rt.openVecLen[sid] = len;
     }
 
     public static void vecPushI64(long val, int sid, GvmRuntime rt) {
@@ -252,7 +340,7 @@ public final class GvmRuntime {
         long off = ref & OFFSET_MASK;
         MemorySegment seg = rt.stacks[sid];
         long len = seg.get(LONG_LE, off);
-        if (idx < 0 || idx >= len) {
+        if (Long.compareUnsigned(idx, len) >= 0) {
             throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
         }
         return seg.get(LONG_LE, off + 8L + (idx << 3));
@@ -263,7 +351,7 @@ public final class GvmRuntime {
         long off = ref & OFFSET_MASK;
         MemorySegment seg = rt.stacks[sid];
         long len = seg.get(LONG_LE, off);
-        if (idx < 0 || idx >= len) {
+        if (Long.compareUnsigned(idx, len) >= 0) {
             throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
         }
         seg.set(LONG_LE, off + 8L + (idx << 3), val);
@@ -274,7 +362,7 @@ public final class GvmRuntime {
         long off = ref & OFFSET_MASK;
         MemorySegment seg = rt.stacks[sid];
         long len = seg.get(LONG_LE, off);
-        if (idx < 0 || idx >= len) {
+        if (Long.compareUnsigned(idx, len) >= 0) {
             throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
         }
         return seg.get(DOUBLE_LE, off + 8L + (idx << 3));
@@ -285,7 +373,7 @@ public final class GvmRuntime {
         long off = ref & OFFSET_MASK;
         MemorySegment seg = rt.stacks[sid];
         long len = seg.get(LONG_LE, off);
-        if (idx < 0 || idx >= len) {
+        if (Long.compareUnsigned(idx, len) >= 0) {
             throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
         }
         seg.set(DOUBLE_LE, off + 8L + (idx << 3), val);

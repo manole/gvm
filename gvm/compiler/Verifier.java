@@ -195,7 +195,8 @@ public final class Verifier {
 
     private static final EnumSet<Op> ALLOC_OPS = EnumSet.of(
             Op.MARK, Op.RESET, Op.ALLOC_STRUCT, Op.VEC_OPEN_I64, Op.VEC_OPEN_F64,
-            Op.VEC_OPEN_STRUCT, Op.STR_CONCAT, Op.MAP_NEW, Op.UNION_PACK
+            Op.VEC_OPEN_STRUCT, Op.VEC_RESUME_I64, Op.VEC_RESUME_F64, Op.VEC_RESUME_STRUCT,
+            Op.STR_CONCAT, Op.MAP_NEW, Op.UNION_PACK
     );
 
     private static List<Transition> step(Module module, FunctionDef fn, int pc, Instruction ins, FrameState st) {
@@ -411,6 +412,37 @@ public final class Verifier {
                 if (vecs[r] != null) throw new VerificationException(fn.name + "@" + pc + ": vec already open on r" + r);
                 vecs[r] = new OpenVec(TypeKind.STRUCT, sidx);
                 stack.add(new AbstractVal(ValueType.refVecStruct(r, sidx), marks[r]));
+            }
+            case VEC_RESUME_I64 -> {
+                int r = (int) ins.arg0;
+                checkRegion(fn, r, pc);
+                if (vecs[r] != null) throw new VerificationException(fn.name + "@" + pc + ": vec already open on r" + r);
+                AbstractVal ref = pop(stack, fn.name, pc);
+                if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.I64 || ref.vtype().region() != r) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_RESUME_I64 requires ref<r" + r + ", vec<i64>>");
+                }
+                vecs[r] = new OpenVec(TypeKind.I64, -1);
+            }
+            case VEC_RESUME_F64 -> {
+                int r = (int) ins.arg0;
+                checkRegion(fn, r, pc);
+                if (vecs[r] != null) throw new VerificationException(fn.name + "@" + pc + ": vec already open on r" + r);
+                AbstractVal ref = pop(stack, fn.name, pc);
+                if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.F64 || ref.vtype().region() != r) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_RESUME_F64 requires ref<r" + r + ", vec<f64>>");
+                }
+                vecs[r] = new OpenVec(TypeKind.F64, -1);
+            }
+            case VEC_RESUME_STRUCT -> {
+                int r = (int) ins.arg0;
+                int sidx = ins.arg1;
+                checkRegion(fn, r, pc);
+                if (vecs[r] != null) throw new VerificationException(fn.name + "@" + pc + ": vec already open on r" + r);
+                AbstractVal ref = pop(stack, fn.name, pc);
+                if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.VEC || ref.vtype().structIdx() != sidx || ref.vtype().region() != r) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_RESUME_STRUCT requires ref<r" + r + ", vec<struct#" + sidx + ">>");
+                }
+                vecs[r] = new OpenVec(TypeKind.STRUCT, sidx);
             }
             case VEC_PUSH_I64 -> {
                 int r = (int) ins.arg0;

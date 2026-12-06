@@ -106,6 +106,28 @@ public final class JlessCompiler {
             if (mname.startsWith("init_") || fn.returnTypes.size() > 1) continue;
 
             ValueType retVt = fn.returnTypes.isEmpty() ? ValueType.voidType() : fn.returnTypes.get(0);
+            if (fn.arenaRegion >= 0) {
+                String retJava = switch (retVt.kind()) {
+                    case VOID -> "void";
+                    case F64 -> "double";
+                    case BOOL -> "boolean";
+                    default -> "long";
+                };
+                List<String> params = new ArrayList<>();
+                params.add("gvm.runtime.GvmArena arena");
+                for (int i = 0; i < fn.paramTypes.size(); i++) {
+                    String pt = switch (fn.paramTypes.get(i).kind()) {
+                        case F64 -> "double";
+                        case BOOL -> "boolean";
+                        default -> "long";
+                    };
+                    params.add(pt + " p" + i);
+                }
+                sb.append("    public static ").append(retJava).append(" ").append(mname)
+                        .append("(").append(String.join(", ", params))
+                        .append(") { throw new UnsupportedOperationException(); }\n");
+                continue;
+            }
             String retJava = javaBridgeType(retVt);
             if (retJava == null) continue;
 

@@ -576,25 +576,21 @@ class TestGVM(unittest.TestCase):
             self.skipTest("java runtime not installed")
 
         root = Path(__file__).resolve().parent.parent.parent
-        jless_src = (
-            root / "samples" / "mixed-java-jless" / "src" / "main" / "jless"
-            / "com" / "example" / "zerogc" / "RBTree.jless"
-        ).read_text(encoding="utf-8")
+        jless_src = (root / "gvm" / "examples" / "Demo.java").read_text(encoding="utf-8")
         mod = compile_java(jless_src)
-        cls_bytes = compile_module_to_class(mod, "com/example/zerogc/RBTree")
+        cls_bytes = compile_module_to_class(mod, "Demo")
         self.assertEqual(cls_bytes[:4], b"\xca\xfe\xba\xbe")
 
         with tempfile.TemporaryDirectory() as tmp:
-            emit_class_file(mod, "com/example/zerogc/RBTree", tmp)
+            emit_class_file(mod, "Demo", tmp)
             # Compile GvmRuntime + a tiny regular Java caller
             caller_src = Path(tmp) / "Caller.java"
             caller_src.write_text(
                 """
-                import com.example.zerogc.RBTree;
+                import java.util.Arrays;
                 public class Caller {
                     public static void main(String[] args) {
-                        System.out.println(RBTree.verifyTree(200));
-                        System.out.println(RBTree.buildAndQueryChecksum(200, 200) > 0);
+                        System.out.println(Arrays.toString(Demo.filterPositive(new long[]{-5, 10, -2, 25, 7})));
                     }
                 }
                 """,
@@ -617,7 +613,7 @@ class TestGVM(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(proc.stdout.strip().splitlines(), ["true", "true"])
+            self.assertEqual(proc.stdout.strip().splitlines(), ["[10, 25, 7]"])
 
     def test_pure_java_jless_compiler_builds_and_runs_on_hotspot(self) -> None:
         import shutil
@@ -630,6 +626,7 @@ class TestGVM(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent.parent
         compiler_files = [
             str(root / "gvm" / "runtime" / "GvmRuntime.java"),
+            str(root / "gvm" / "runtime" / "GvmArena.java"),
             str(root / "gvm" / "compiler" / "Bytecode.java"),
             str(root / "gvm" / "compiler" / "Verifier.java"),
             str(root / "gvm" / "compiler" / "Parser.java"),
@@ -723,9 +720,12 @@ class TestGVM(unittest.TestCase):
             self.assertIn("countDistinct               : 6", proc.stdout)
             self.assertIn("scoreBatch(100)             : 10650", proc.stdout)
             self.assertIn("ArrayList<Long> test        : 3010", proc.stdout)
+            self.assertIn("12-stack dynamic pool test  : 12000", proc.stdout)
             self.assertIn("LinkedList<Long> test       : 10090", proc.stdout)
             self.assertIn("HashMap<L,L> test           : 2501", proc.stdout)
             self.assertIn("RBTree.verifyTree(2,000)    : true", proc.stdout)
+            self.assertIn("GvmArena cross-arena guard  : true", proc.stdout)
+            self.assertIn("GvmArena use-after-close    : true", proc.stdout)
             self.assertIn(".jless JVM Heap = 0 B", proc.stdout)
             stub = sample / "build" / "generated-stubs" / "com" / "example" / "zerogc" / "HashMap.java"
             self.assertTrue(stub.exists())

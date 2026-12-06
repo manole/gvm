@@ -9,7 +9,7 @@ import java.util.Objects;
  * GVM v0.2 intermediate representation: types, inline layouts, opcodes, functions, and modules.
  */
 public final class Bytecode {
-    public static final int NUM_DATA_STACKS = 8;
+    public static final int NUM_DATA_STACKS = 32; // Dynamic scratch stack pool S0..S31 per thread
     public static final int STATIC_STACK_ID = 0xFE;
     public static final int SLOT_SIZE = 8;
 
@@ -123,6 +123,7 @@ public final class Bytecode {
         JMP, JMP_IF_FALSE, INVOKE, RET, RET_VOID,
         MARK, RESET, ALLOC_STRUCT, GET_FIELD, SET_FIELD, GET_SUBSTRUCT_REF, COPY_STRUCT,
         VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT,
+        VEC_RESUME_I64, VEC_RESUME_F64, VEC_RESUME_STRUCT,
         VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT, VEC_CLOSE,
         VEC_LEN, VEC_GET_I64, VEC_SET_I64, VEC_GET_F64, VEC_SET_F64, VEC_GET_ELEM_REF,
         PUSH_STR_LIT, STR_CONCAT, STR_LEN, STR_EQ,
@@ -148,6 +149,7 @@ public final class Bytecode {
     public static final class FunctionDef {
         public final String name;
         public final int numRegions;
+        public final int arenaRegion; // >= 0 if method accepts a first-class GvmArena parameter
         public final List<ValueType> paramTypes;
         public final List<ValueType> returnTypes;
         public final List<ValueType> localTypes;
@@ -156,6 +158,7 @@ public final class Bytecode {
         public FunctionDef(
                 String name,
                 int numRegions,
+                int arenaRegion,
                 List<ValueType> paramTypes,
                 List<ValueType> returnTypes,
                 List<ValueType> localTypes,
@@ -163,6 +166,7 @@ public final class Bytecode {
         ) {
             this.name = name;
             this.numRegions = numRegions;
+            this.arenaRegion = arenaRegion;
             this.paramTypes = paramTypes;
             this.returnTypes = returnTypes;
             this.localTypes = localTypes;

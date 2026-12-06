@@ -55,6 +55,41 @@ public class ArrayList {
         return p.first() * 100 + p.second(); // 30 * 100 + 10 = 3010
     }
 
+    // Proves dynamic virtual stack pool lifts the old K=8 cap: 12 concurrently growing lists!
+    public static long partitionTwelveBuckets(long n) {
+        ArrayList<Long> b0 = new ArrayList<>();
+        ArrayList<Long> b1 = new ArrayList<>();
+        ArrayList<Long> b2 = new ArrayList<>();
+        ArrayList<Long> b3 = new ArrayList<>();
+        ArrayList<Long> b4 = new ArrayList<>();
+        ArrayList<Long> b5 = new ArrayList<>();
+        ArrayList<Long> b6 = new ArrayList<>();
+        ArrayList<Long> b7 = new ArrayList<>();
+        ArrayList<Long> b8 = new ArrayList<>();
+        ArrayList<Long> b9 = new ArrayList<>();
+        ArrayList<Long> b10 = new ArrayList<>();
+        ArrayList<Long> b11 = new ArrayList<>();
+        for (long i = 0; i < n; i++) {
+            switch (i % 12) {
+                case 0 -> b0.add(i);
+                case 1 -> b1.add(i);
+                case 2 -> b2.add(i);
+                case 3 -> b3.add(i);
+                case 4 -> b4.add(i);
+                case 5 -> b5.add(i);
+                case 6 -> b6.add(i);
+                case 7 -> b7.add(i);
+                case 8 -> b8.add(i);
+                case 9 -> b9.add(i);
+                case 10 -> b10.add(i);
+                default -> b11.add(i);
+            }
+        }
+        return b0.size() + b1.size() + b2.size() + b3.size()
+                + b4.size() + b5.size() + b6.size() + b7.size()
+                + b8.size() + b9.size() + b10.size() + b11.size();
+    }
+
     public static long benchmarkPointArray(long n) {
         ArrayList<Point> items = new ArrayList<>();
         for (long i = 0; i < n; i++) {

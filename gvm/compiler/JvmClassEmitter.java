@@ -19,6 +19,8 @@ import java.util.*;
 public final class JvmClassEmitter {
     private static final String RT_INTERNAL = "gvm/runtime/GvmRuntime";
     private static final String RT_DESC = "L" + RT_INTERNAL + ";";
+    private static final String ARENA_INTERNAL = "gvm/runtime/GvmArena";
+    private static final String ARENA_DESC = "L" + ARENA_INTERNAL + ";";
 
     // JVM Opcodes
     private static final int OP_ICONST_0 = 0x03;
@@ -36,6 +38,7 @@ public final class JvmClassEmitter {
     private static final int OP_DLOAD = 0x18;
     private static final int OP_ALOAD = 0x19;
     private static final int OP_LALOAD = 0x2F;
+    private static final int OP_ISTORE = 0x36;
     private static final int OP_LSTORE = 0x37;
     private static final int OP_DSTORE = 0x39;
     private static final int OP_ASTORE = 0x3A;
@@ -76,6 +79,7 @@ public final class JvmClassEmitter {
     private static final int OP_RETURN = 0xB1;
     private static final int OP_GETSTATIC = 0xB2;
     private static final int OP_PUTSTATIC = 0xB3;
+    private static final int OP_INVOKEVIRTUAL = 0xB6;
     private static final int OP_INVOKESTATIC = 0xB8;
     private static final int OP_NEWARRAY = 0xBC;
     private static final int OP_WIDE = 0xC4;
@@ -226,6 +230,11 @@ public final class JvmClassEmitter {
 
         void invokestatic(String cls, String name, String desc) {
             u1(OP_INVOKESTATIC);
+            u2(cp.methodref(cls, name, desc));
+        }
+
+        void invokevirtual(String cls, String name, String desc) {
+            u1(OP_INVOKEVIRTUAL);
             u2(cp.methodref(cls, name, desc));
         }
 
@@ -549,6 +558,19 @@ public final class JvmClassEmitter {
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecOpen", "(I" + RT_DESC + ")J");
                 }
+                case VEC_RESUME_I64, VEC_RESUME_F64 -> {
+                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.pushInt(8);
+                    cb.varOp(OP_ALOAD, rtSlot);
+                    cb.invokestatic(RT_INTERNAL, "vecResume", "(JII" + RT_DESC + ")V");
+                }
+                case VEC_RESUME_STRUCT -> {
+                    int sz = module.structs.get(ins.arg1).byteSize;
+                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.pushInt(sz);
+                    cb.varOp(OP_ALOAD, rtSlot);
+                    cb.invokestatic(RT_INTERNAL, "vecResume", "(JII" + RT_DESC + ")V");
+                }
                 case VEC_PUSH_I64 -> {
                     cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
                     cb.varOp(OP_ALOAD, rtSlot);
@@ -662,6 +684,12 @@ public final class JvmClassEmitter {
         String javaName = fn.name.substring(prefix.length());
         if (javaName.startsWith("init_") || fn.returnTypes.size() > 1) return;
 
+        // First-class GvmArena bridge: `public static <ret> m(GvmArena arena, ...)`
+        if (fn.arenaRegion >= 0) {
+            emitArenaPublicBridge(fn, javaName);
+            return;
+        }
+
         ValueType retVt = fn.returnTypes.isEmpty() ? ValueType.voidType() : fn.returnTypes.get(0);
         String retDesc = bridgeRetDesc(retVt);
         if (retDesc == null) return;
@@ -770,6 +798,99 @@ public final class JvmClassEmitter {
             cb.u1(OP_IRETURN);
         } else {
             if (retLocal >= 0) cb.varOp(OP_LLOAD, retLocal);
+            cb.u1(OP_LRETURN);
+        }
+
+        methods.add(new MethodRec(
+                ACC_PUBLIC | ACC_STATIC,
+                javaName,
+                bridgeDesc,
+                cb.toBytes(),
+                Math.max(16, fn.paramTypes.size() * 2 + fn.numRegions + 6),
+                nextSlot + 2
+        ));
+    }
+
+    private void emitArenaPublicBridge(FunctionDef fn, String javaName) {
+        ValueType retVt = fn.returnTypes.isEmpty() ? ValueType.voidType() : fn.returnTypes.get(0);
+        String retDesc = switch (retVt.kind()) {
+            case VOID -> "V";
+            case F64 -> "D";
+            case BOOL -> "Z";
+            default -> "J"; // I64 or off-heap arena handle (ref)
+        };
+
+        List<String> paramDescs = new ArrayList<>();
+        paramDescs.add(ARENA_DESC);
+        for (ValueType pt : fn.paramTypes) {
+            String pd = switch (pt.kind()) {
+                case F64 -> "D";
+                case BOOL -> "Z";
+                default -> "J"; // I64 or validated arena handle (ref)
+            };
+            paramDescs.add(pd);
+        }
+        String bridgeDesc = "(" + String.join("", paramDescs) + ")" + retDesc;
+        CodeBuf cb = new CodeBuf(cp);
+
+        int[] inSlots = new int[paramDescs.size()];
+        int nextSlot = 0;
+        for (int i = 0; i < paramDescs.size(); i++) {
+            inSlots[i] = nextSlot;
+            nextSlot += (paramDescs.get(i).equals("J") || paramDescs.get(i).equals("D")) ? 2 : 1;
+        }
+        int rtSlot = nextSlot++;
+        int arenaSidSlot = nextSlot++;
+
+        // Fetch GvmRuntime directly from arena (zero ThreadLocal lookup) and verify arena is open
+        cb.varOp(OP_ALOAD, 0);
+        cb.invokevirtual(ARENA_INTERNAL, "runtime", "()" + RT_DESC);
+        cb.varOp(OP_ASTORE, rtSlot);
+        cb.varOp(OP_ALOAD, 0);
+        cb.invokevirtual(ARENA_INTERNAL, "stackId", "()I");
+        cb.varOp(OP_ISTORE, arenaSidSlot);
+
+        // Push validated GVM arguments
+        for (int i = 0; i < fn.paramTypes.size(); i++) {
+            ValueType pt = fn.paramTypes.get(i);
+            int slot = inSlots[i + 1];
+            if (pt.isRef()) {
+                cb.varOp(OP_ALOAD, 0);
+                cb.varOp(OP_LLOAD, slot);
+                cb.invokevirtual(ARENA_INTERNAL, "validateRef", "(J)J");
+            } else if (pt.kind() == TypeKind.F64) {
+                cb.varOp(OP_DLOAD, slot);
+            } else if (pt.kind() == TypeKind.BOOL) {
+                cb.varOp(OP_ILOAD, slot);
+                cb.u1(OP_I2L);
+            } else {
+                cb.varOp(OP_LLOAD, slot);
+            }
+        }
+
+        // Region map: r0 = arena.stackId() (S32..S252), r1.. = scratch stacks S0, S1, ...
+        for (int r = 0; r < fn.numRegions; r++) {
+            if (r == fn.arenaRegion) cb.varOp(OP_ILOAD, arenaSidSlot);
+            else cb.pushInt(r - 1);
+        }
+        cb.varOp(OP_ALOAD, rtSlot);
+        cb.invokestatic(className, "_gvm$" + fn.name, internalFnDesc(fn));
+
+        if (retVt.kind() == TypeKind.VOID) {
+            cb.u1(OP_RETURN);
+        } else if (retVt.kind() == TypeKind.F64) {
+            cb.u1(OP_DRETURN);
+        } else if (retVt.kind() == TypeKind.BOOL) {
+            cb.u1(OP_LCONST_0);
+            cb.u1(OP_LCMP);
+            cb.u1(OP_IFEQ);
+            cb.i2(7);
+            cb.u1(OP_ICONST_1);
+            cb.u1(OP_GOTO);
+            cb.i2(4);
+            cb.u1(OP_ICONST_0);
+            cb.u1(OP_IRETURN);
+        } else {
             cb.u1(OP_LRETURN);
         }
 
