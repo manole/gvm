@@ -1,12 +1,16 @@
 package gvm.runtime;
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 /**
  * Zero-GC off-heap Data Stack runtime for GVM-compiled .jless classes running on HotSpot JVM.
+ *
+ * Uses native-order DirectByteBuffers (`ByteBuffer.allocateDirect`) so HotSpot C2 compiles
+ * off-heap loads/stores directly to raw native memory instructions with int range-check elimination
+ * (~15 IR nodes/access vs ~250 IR nodes/access for ScopedMemoryAccess), while keeping 100% of
+ * data off the JVM GC heap (0 B heap allocation, 0 GC scanning).
  *
  * Supports:
  * - Dynamic scratch stack pool: up to 32 lazily-allocated transient Data Stacks (S0..S31) per thread
@@ -17,30 +21,24 @@ import java.nio.charset.StandardCharsets;
 public final class GvmRuntime {
     public static final int NUM_SCRATCH_STACKS = 32;
     public static final int ARENA_STACK_BASE = 32;
-    public static final int AUTO_STACK_ID = 252; // ephemeral mount slot for Arena.ofAuto()-backed GvmArenas
+    public static final int AUTO_STACK_ID = 252; // ephemeral mount slot for auto-managed GvmArenas
     public static final int MAX_DATA_STACKS = 253; // 0..31 scratch, 32..251 confined/pooled GvmArena, 252 auto mount, 0xFE static
     public static final int STATIC_STACK_ID = 0xFE;
     private static final int MAX_POOLED_ARENAS = 16;
     public static final long MAX_RETAINED_POOLED_BYTES = 16L * 1024L * 1024L; // evict oversized spikes on release
-    public static final long DEFAULT_STACK_BYTES = 64L * 1024L * 1024L;
+    public static final long DEFAULT_STACK_BYTES = 8L * 1024L * 1024L;
     private static final long OFFSET_MASK = 0x00FFFFFFFFFFFFFFL;
     private static final int MAP_HEADER_SIZE = 16;
     private static final int MAP_SLOT_SIZE = 24;
 
-    private static final ValueLayout.OfLong LONG_LE = ValueLayout.JAVA_LONG;
-    private static final ValueLayout.OfDouble DOUBLE_LE = ValueLayout.JAVA_DOUBLE;
-    private static final ValueLayout.OfByte BYTE = ValueLayout.JAVA_BYTE;
-
-    // Shared static read-only segment for interned 'static String literals
-    private static final Arena STATIC_ARENA = Arena.ofShared();
-    private static final MemorySegment STATIC_SEG = STATIC_ARENA.allocate(4L * 1024L * 1024L, 8);
+    // Shared static read-only off-heap buffer for interned 'static String literals
+    private static final ByteBuffer STATIC_SEG = ByteBuffer.allocateDirect(1024 * 1024).order(ByteOrder.nativeOrder());
     private static long staticSp = 0L;
 
     private static final ThreadLocal<GvmRuntime> THREAD_RT = ThreadLocal.withInitial(GvmRuntime::new);
 
-    public final Arena arena;
     public final long defaultStackBytes;
-    public final MemorySegment[] stacks;
+    public final ByteBuffer[] stacks;
     public final long[] stackCapacities;
     public final long[] sp;
     public final long[] peak;
@@ -62,9 +60,8 @@ public final class GvmRuntime {
     }
 
     public GvmRuntime(long stackBytes) {
-        this.arena = Arena.ofConfined();
         this.defaultStackBytes = stackBytes;
-        this.stacks = new MemorySegment[MAX_DATA_STACKS];
+        this.stacks = new ByteBuffer[MAX_DATA_STACKS];
         this.stackCapacities = new long[MAX_DATA_STACKS];
         this.sp = new long[MAX_DATA_STACKS];
         this.peak = new long[MAX_DATA_STACKS];
@@ -80,19 +77,19 @@ public final class GvmRuntime {
         this.autoBindDepth = 0;
         this.marks[AUTO_STACK_ID] = new long[64];
         this.openVecHdr[AUTO_STACK_ID] = -1L;
-        // Pre-allocate first 4 scratch stacks for zero lazy-init cost on common hot paths
-        for (int i = 0; i < 4; i++) {
+        // Pre-allocate first 2 scratch stacks for zero lazy-init cost on common hot paths
+        for (int i = 0; i < 2; i++) {
             ensureScratchStack(i);
         }
     }
 
-    private MemorySegment ensureScratchStack(int sid) {
-        MemorySegment seg = stacks[sid];
+    private ByteBuffer ensureScratchStack(int sid) {
+        ByteBuffer seg = stacks[sid];
         if (seg == null) {
             if (sid >= ARENA_STACK_BASE) {
                 throw new IllegalStateException("GvmArena slot S" + sid + " is not attached or has been closed");
             }
-            seg = arena.allocate(defaultStackBytes, 8);
+            seg = ByteBuffer.allocateDirect((int) defaultStackBytes).order(ByteOrder.nativeOrder());
             stacks[sid] = seg;
             stackCapacities[sid] = defaultStackBytes;
             marks[sid] = new long[256];
@@ -101,7 +98,7 @@ public final class GvmRuntime {
         return seg;
     }
 
-    int attachArena(GvmArena arenaObj, MemorySegment seg, long byteSize) {
+    int attachArena(GvmArena arenaObj, ByteBuffer seg, long byteSize) {
         int sid = findFreeArenaSlot();
         if (sid < 0 && arenaPoolTop > 0) {
             // Reclaim a cached pooled arena if confined slots are full
@@ -165,6 +162,9 @@ public final class GvmRuntime {
 
     void releasePooledArena(GvmArena a) {
         int sid = a.enterStackId();
+        if (sp[sid] > peak[sid]) {
+            peak[sid] = sp[sid];
+        }
         sp[sid] = 0L;
         markTop[sid] = 0;
         openVecHdr[sid] = -1L;
@@ -238,7 +238,7 @@ public final class GvmRuntime {
     public long totalPeakBytes() {
         long sum = 0;
         for (int i = 0; i < MAX_DATA_STACKS; i++) {
-            sum += peak[i];
+            sum += Math.max(peak[i], sp[i]);
         }
         return sum;
     }
@@ -254,25 +254,43 @@ public final class GvmRuntime {
     public static synchronized long internStaticString(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         long aligned = (8L + bytes.length + 7L) & ~7L;
-        if (staticSp + aligned > STATIC_SEG.byteSize()) {
+        if (staticSp + aligned > STATIC_SEG.capacity()) {
             throw new RuntimeException("GVM static string segment overflow");
         }
-        long off = staticSp;
+        int off = (int) staticSp;
         staticSp += aligned;
-        STATIC_SEG.set(LONG_LE, off, bytes.length);
+        STATIC_SEG.putLong(off, bytes.length);
         for (int i = 0; i < bytes.length; i++) {
-            STATIC_SEG.set(BYTE, off + 8L + i, bytes[i]);
+            STATIC_SEG.put(off + 8 + i, bytes[i]);
         }
-        return ((long) STATIC_STACK_ID << 56) | off;
+        return ((long) STATIC_STACK_ID << 56) | (off & 0xFFFFFFFFL);
     }
 
     private static long bump(int sid, long nbytes, GvmRuntime rt) {
-        if (rt.stacks[sid] == null) {
-            rt.ensureScratchStack(sid);
-        }
         long aligned = (nbytes + 7L) & ~7L;
         long off = rt.sp[sid];
         long next = off + aligned;
+        if (next > rt.stackCapacities[sid]) {
+            return bumpSlow(sid, off, next, rt);
+        }
+        rt.sp[sid] = next;
+        return off;
+    }
+
+    private static long bumpAligned(int sid, long aligned, GvmRuntime rt) {
+        long off = rt.sp[sid];
+        long next = off + aligned;
+        if (next > rt.stackCapacities[sid]) {
+            return bumpSlow(sid, off, next, rt);
+        }
+        rt.sp[sid] = next;
+        return off;
+    }
+
+    private static long bumpSlow(int sid, long off, long next, GvmRuntime rt) {
+        if (rt.stacks[sid] == null) {
+            rt.ensureScratchStack(sid);
+        }
         if (next > rt.stackCapacities[sid]) {
             GvmArena arenaObj = rt.attachedArenas[sid];
             if (arenaObj != null) {
@@ -282,11 +300,11 @@ public final class GvmRuntime {
             }
         }
         rt.sp[sid] = next;
-        if (next > rt.peak[sid]) {
-            rt.peak[sid] = next;
-        }
-        rt.bumpAllocs++;
         return off;
+    }
+
+    private static IndexOutOfBoundsException oob(long idx, long len) {
+        return new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
     }
 
     // -----------------------------------------------------------------------
@@ -309,6 +327,10 @@ public final class GvmRuntime {
     }
 
     public static void reset(int sid, GvmRuntime rt) {
+        long cur = rt.sp[sid];
+        if (cur > rt.peak[sid]) {
+            rt.peak[sid] = cur;
+        }
         int top = rt.markTop[sid] - 1;
         rt.markTop[sid] = top;
         rt.sp[sid] = rt.marks[sid][top];
@@ -320,76 +342,72 @@ public final class GvmRuntime {
     // -----------------------------------------------------------------------
 
     public static long allocStruct(int sid, int byteSize, GvmRuntime rt) {
-        long aligned = (byteSize + 7L) & ~7L;
-        long off = bump(sid, aligned, rt);
-        MemorySegment seg = rt.stacks[sid];
-        for (long p = 0; p < aligned; p += 8L) {
-            seg.set(LONG_LE, off + p, 0L);
+        int aligned = (byteSize + 7) & ~7;
+        int off = (int) bumpAligned(sid, aligned, rt);
+        ByteBuffer seg = rt.stacks[sid];
+        for (int p = 0; p < aligned; p += 8) {
+            seg.putLong(off + p, 0L);
         }
-        return ((long) sid << 56) | off;
+        return ((long) sid << 56) | (off & 0xFFFFFFFFL);
     }
 
-    public static MemorySegment stackSeg(int sid, GvmRuntime rt) {
-        MemorySegment seg = rt.stacks[sid];
+    public static ByteBuffer stackSeg(int sid, GvmRuntime rt) {
+        ByteBuffer seg = rt.stacks[sid];
         if (seg == null) {
             seg = rt.ensureScratchStack(sid);
         }
         return seg;
     }
 
-    public static long getFieldSeg(long ref, int byteOff, MemorySegment seg) {
-        return seg.get(LONG_LE, (ref & OFFSET_MASK) + byteOff);
+    public static long getFieldSeg(long ref, int byteOff, ByteBuffer seg) {
+        return seg.getLong((int) ref + byteOff);
     }
 
-    public static void setFieldSeg(long ref, long val, int byteOff, MemorySegment seg) {
-        seg.set(LONG_LE, (ref & OFFSET_MASK) + byteOff, val);
+    public static void setFieldSeg(long ref, long val, int byteOff, ByteBuffer seg) {
+        seg.putLong((int) ref + byteOff, val);
     }
 
-    public static double getFieldF64Seg(long ref, int byteOff, MemorySegment seg) {
-        return seg.get(DOUBLE_LE, (ref & OFFSET_MASK) + byteOff);
+    public static double getFieldF64Seg(long ref, int byteOff, ByteBuffer seg) {
+        return seg.getDouble((int) ref + byteOff);
     }
 
-    public static void setFieldF64Seg(long ref, double val, int byteOff, MemorySegment seg) {
-        seg.set(DOUBLE_LE, (ref & OFFSET_MASK) + byteOff, val);
+    public static void setFieldF64Seg(long ref, double val, int byteOff, ByteBuffer seg) {
+        seg.putDouble((int) ref + byteOff, val);
     }
 
     public static long getField(long ref, int byteOff, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = (ref & OFFSET_MASK) + byteOff;
-        return rt.stacks[sid].get(LONG_LE, off);
+        return rt.stacks[sid].getLong((int) ref + byteOff);
     }
 
     public static void setField(long ref, long val, int byteOff, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = (ref & OFFSET_MASK) + byteOff;
-        rt.stacks[sid].set(LONG_LE, off, val);
+        rt.stacks[sid].putLong((int) ref + byteOff, val);
     }
 
     public static double getFieldF64(long ref, int byteOff, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = (ref & OFFSET_MASK) + byteOff;
-        return rt.stacks[sid].get(DOUBLE_LE, off);
+        return rt.stacks[sid].getDouble((int) ref + byteOff);
     }
 
     public static void setFieldF64(long ref, double val, int byteOff, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = (ref & OFFSET_MASK) + byteOff;
-        rt.stacks[sid].set(DOUBLE_LE, off, val);
+        rt.stacks[sid].putDouble((int) ref + byteOff, val);
     }
 
     public static void copyStruct(long dstRef, long srcRef, int byteSize, GvmRuntime rt) {
         int dstSid = (int) (dstRef >>> 56);
-        long dstOff = dstRef & OFFSET_MASK;
+        int dstOff = (int) dstRef;
         int srcSid = (int) (srcRef >>> 56);
-        long srcOff = srcRef & OFFSET_MASK;
-        MemorySegment srcSeg = rt.stacks[srcSid];
-        MemorySegment dstSeg = rt.stacks[dstSid];
+        int srcOff = (int) srcRef;
+        ByteBuffer srcSeg = rt.stacks[srcSid];
+        ByteBuffer dstSeg = rt.stacks[dstSid];
         if (byteSize <= 64) {
-            for (long p = 0; p < byteSize; p += 8L) {
-                dstSeg.set(LONG_LE, dstOff + p, srcSeg.get(LONG_LE, srcOff + p));
+            for (int p = 0; p < byteSize; p += 8) {
+                dstSeg.putLong(dstOff + p, srcSeg.getLong(srcOff + p));
             }
         } else {
-            MemorySegment.copy(srcSeg, srcOff, dstSeg, dstOff, byteSize);
+            dstSeg.put(dstOff, srcSeg, srcOff, byteSize);
         }
     }
 
@@ -398,8 +416,8 @@ public final class GvmRuntime {
     // -----------------------------------------------------------------------
 
     public static long vecOpen(int sid, GvmRuntime rt) {
-        long hdrOff = bump(sid, 8L, rt);
-        rt.stacks[sid].set(LONG_LE, hdrOff, 0L);
+        long hdrOff = bumpAligned(sid, 8L, rt);
+        rt.stacks[sid].putLong((int) hdrOff, 0L);
         rt.openVecHdr[sid] = hdrOff;
         rt.openVecLen[sid] = 0L;
         return ((long) sid << 56) | hdrOff;
@@ -411,8 +429,8 @@ public final class GvmRuntime {
             throw new IllegalStateException("Cannot resume ArrayList: handle stack S" + refSid + " != S" + sid);
         }
         long hdrOff = vecRef & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, hdrOff);
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong((int) hdrOff);
         long expectedTip = hdrOff + 8L + len * elemSize;
         if (rt.sp[sid] != expectedTip) {
             throw new IllegalStateException(
@@ -424,275 +442,307 @@ public final class GvmRuntime {
     }
 
     public static void vecPushI64(long val, int sid, GvmRuntime rt) {
-        long off = bump(sid, 8L, rt);
-        MemorySegment seg = rt.stacks[sid];
-        seg.set(LONG_LE, off, val);
+        int off = (int) bumpAligned(sid, 8L, rt);
+        ByteBuffer seg = rt.stacks[sid];
+        seg.putLong(off, val);
         long newLen = rt.openVecLen[sid] + 1L;
         rt.openVecLen[sid] = newLen;
-        seg.set(LONG_LE, rt.openVecHdr[sid], newLen);
+        seg.putLong((int) rt.openVecHdr[sid], newLen);
     }
 
     public static void vecPushF64(double val, int sid, GvmRuntime rt) {
-        long off = bump(sid, 8L, rt);
-        MemorySegment seg = rt.stacks[sid];
-        seg.set(DOUBLE_LE, off, val);
+        int off = (int) bumpAligned(sid, 8L, rt);
+        ByteBuffer seg = rt.stacks[sid];
+        seg.putDouble(off, val);
         long newLen = rt.openVecLen[sid] + 1L;
         rt.openVecLen[sid] = newLen;
-        seg.set(LONG_LE, rt.openVecHdr[sid], newLen);
+        seg.putLong((int) rt.openVecHdr[sid], newLen);
     }
 
     public static void vecPushStruct(long srcRef, int sid, int byteSize, GvmRuntime rt) {
         int srcSid = (int) (srcRef >>> 56);
-        long srcOff = srcRef & OFFSET_MASK;
-        long dstOff = bump(sid, byteSize, rt);
-        MemorySegment srcSeg = rt.stacks[srcSid];
-        MemorySegment dstSeg = rt.stacks[sid];
+        int srcOff = (int) srcRef;
+        int dstOff = (int) bump(sid, byteSize, rt);
+        ByteBuffer srcSeg = rt.stacks[srcSid];
+        ByteBuffer dstSeg = rt.stacks[sid];
         if (byteSize <= 64) {
-            for (long p = 0; p < byteSize; p += 8L) {
-                dstSeg.set(LONG_LE, dstOff + p, srcSeg.get(LONG_LE, srcOff + p));
+            for (int p = 0; p < byteSize; p += 8) {
+                dstSeg.putLong(dstOff + p, srcSeg.getLong(srcOff + p));
             }
         } else {
-            MemorySegment.copy(srcSeg, srcOff, dstSeg, dstOff, byteSize);
+            dstSeg.put(dstOff, srcSeg, srcOff, byteSize);
         }
         long newLen = rt.openVecLen[sid] + 1L;
         rt.openVecLen[sid] = newLen;
-        dstSeg.set(LONG_LE, rt.openVecHdr[sid], newLen);
+        dstSeg.putLong((int) rt.openVecHdr[sid], newLen);
+    }
+
+    public static void vecPushI64NoFlush(long val, int sid, GvmRuntime rt) {
+        int off = (int) bumpAligned(sid, 8L, rt);
+        rt.stacks[sid].putLong(off, val);
+        rt.openVecLen[sid]++;
+    }
+
+    public static void vecPushF64NoFlush(double val, int sid, GvmRuntime rt) {
+        int off = (int) bumpAligned(sid, 8L, rt);
+        rt.stacks[sid].putDouble(off, val);
+        rt.openVecLen[sid]++;
     }
 
     public static long vecEmplaceStruct(int sid, int byteSize, GvmRuntime rt) {
-        long dstOff = bump(sid, byteSize, rt);
-        MemorySegment dstSeg = rt.stacks[sid];
+        long dstOff = bumpAligned(sid, byteSize, rt);
+        ByteBuffer dstSeg = rt.stacks[sid];
         long newLen = rt.openVecLen[sid] + 1L;
         rt.openVecLen[sid] = newLen;
-        dstSeg.set(LONG_LE, rt.openVecHdr[sid], newLen);
+        dstSeg.putLong((int) rt.openVecHdr[sid], newLen);
+        return ((long) sid << 56) | dstOff;
+    }
+
+    public static long vecEmplaceStructNoFlush(int sid, int byteSize, GvmRuntime rt) {
+        long dstOff = bumpAligned(sid, byteSize, rt);
+        rt.openVecLen[sid]++;
         return ((long) sid << 56) | dstOff;
     }
 
     public static void vecClose(int sid, GvmRuntime rt) {
-        rt.openVecHdr[sid] = -1L;
-        rt.openVecLen[sid] = 0L;
+        long hdr = rt.openVecHdr[sid];
+        if (hdr >= 0L) {
+            rt.stacks[sid].putLong((int) hdr, rt.openVecLen[sid]);
+            rt.openVecHdr[sid] = -1L;
+            rt.openVecLen[sid] = 0L;
+        }
     }
 
     public static long vecLen(long ref, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        return rt.stacks[sid].get(LONG_LE, off);
+        return rt.stacks[sid].getLong((int) ref);
     }
 
     public static long vecGetI64(long ref, long idx, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(LONG_LE, off + 8L + (idx << 3));
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getLong(off + 8 + ((int) idx << 3));
     }
 
     public static void vecSetI64(long ref, long idx, long val, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        seg.set(LONG_LE, off + 8L + (idx << 3), val);
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putLong(off + 8 + ((int) idx << 3), val);
     }
 
     public static double vecGetF64(long ref, long idx, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(DOUBLE_LE, off + 8L + (idx << 3));
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getDouble(off + 8 + ((int) idx << 3));
     }
 
     public static void vecSetF64(long ref, long idx, double val, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        seg.set(DOUBLE_LE, off + 8L + (idx << 3), val);
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putDouble(off + 8 + ((int) idx << 3), val);
     }
 
     public static long vecGetElemRef(long ref, long idx, int elemSize, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        long len = rt.stacks[sid].get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return ((long) sid << 56) | (off + 8L + idx * elemSize);
+        int off = (int) ref;
+        long len = rt.stacks[sid].getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return ((long) sid << 56) | ((off + 8 + (int) idx * elemSize) & 0xFFFFFFFFL);
     }
 
     public static long vecGetStructField(long ref, long idx, int elemSize, int fieldOff, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(LONG_LE, off + 8L + idx * elemSize + fieldOff);
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getLong(off + 8 + (int) idx * elemSize + fieldOff);
     }
 
-    public static long vecLenSeg(long ref, MemorySegment seg) {
-        return seg.get(LONG_LE, ref & OFFSET_MASK);
+    public static long vecLenSeg(long ref, ByteBuffer seg) {
+        return seg.getLong((int) ref);
     }
 
-    public static long vecGetI64Seg(long ref, long idx, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(LONG_LE, off + 8L + (idx << 3));
+    public static long vecGetI64Seg(long ref, long idx, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getLong(off + 8 + ((int) idx << 3));
     }
 
-    public static void vecSetI64Seg(long ref, long idx, long val, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        seg.set(LONG_LE, off + 8L + (idx << 3), val);
+    public static void vecSetI64Seg(long ref, long idx, long val, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putLong(off + 8 + ((int) idx << 3), val);
     }
 
-    public static double vecGetF64Seg(long ref, long idx, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(DOUBLE_LE, off + 8L + (idx << 3));
+    public static double vecGetF64Seg(long ref, long idx, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getDouble(off + 8 + ((int) idx << 3));
     }
 
-    public static void vecSetF64Seg(long ref, long idx, double val, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        seg.set(DOUBLE_LE, off + 8L + (idx << 3), val);
+    public static void vecSetF64Seg(long ref, long idx, double val, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putDouble(off + 8 + ((int) idx << 3), val);
     }
 
-    public static long vecGetElemRefSeg(long ref, long idx, int elemSize, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return (ref & ~OFFSET_MASK) | (off + 8L + idx * elemSize);
+    public static long vecGetElemRefSeg(long ref, long idx, int elemSize, ByteBuffer seg) {
+        long len = seg.getLong((int) ref);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return ref + 8L + idx * elemSize;
     }
 
-    public static long vecGetStructFieldSeg(long ref, long idx, int elemSize, int fieldOff, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(LONG_LE, off + 8L + idx * elemSize + fieldOff);
+    public static long vecGetElemRefLen(long ref, long idx, int elemSize, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return ref + 8L + idx * elemSize;
     }
 
-    public static double vecGetStructFieldF64Seg(long ref, long idx, int elemSize, int fieldOff, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(DOUBLE_LE, off + 8L + idx * elemSize + fieldOff);
+    public static long vecGetI64Len(long ref, long idx, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getLong((int) ref + 8 + ((int) idx << 3));
     }
 
-    public static void vecSetStructFieldSeg(long ref, long idx, long val, int elemSize, int fieldOff, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        seg.set(LONG_LE, off + 8L + idx * elemSize + fieldOff, val);
+    public static void vecSetI64Len(long ref, long idx, long val, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putLong((int) ref + 8 + ((int) idx << 3), val);
     }
 
-    public static void vecSetStructFieldF64Seg(long ref, long idx, double val, int elemSize, int fieldOff, MemorySegment seg) {
-        long off = ref & OFFSET_MASK;
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        seg.set(DOUBLE_LE, off + 8L + idx * elemSize + fieldOff, val);
+    public static double vecGetF64Len(long ref, long idx, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getDouble((int) ref + 8 + ((int) idx << 3));
+    }
+
+    public static void vecSetF64Len(long ref, long idx, double val, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putDouble((int) ref + 8 + ((int) idx << 3), val);
+    }
+
+    public static long vecGetStructFieldLen(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getLong((int) ref + 8 + (int) idx * elemSize + fieldOff);
+    }
+
+    public static double vecGetStructFieldF64Len(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getDouble((int) ref + 8 + (int) idx * elemSize + fieldOff);
+    }
+
+    public static void vecSetStructFieldLen(long ref, long idx, long val, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putLong((int) ref + 8 + (int) idx * elemSize + fieldOff, val);
+    }
+
+    public static void vecSetStructFieldF64Len(long ref, long idx, double val, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putDouble((int) ref + 8 + (int) idx * elemSize + fieldOff, val);
+    }
+
+    public static long vecGetStructFieldSeg(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getLong(off + 8 + (int) idx * elemSize + fieldOff);
+    }
+
+    public static double vecGetStructFieldF64Seg(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getDouble(off + 8 + (int) idx * elemSize + fieldOff);
+    }
+
+    public static void vecSetStructFieldSeg(long ref, long idx, long val, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putLong(off + 8 + (int) idx * elemSize + fieldOff, val);
+    }
+
+    public static void vecSetStructFieldF64Seg(long ref, long idx, double val, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        seg.putDouble(off + 8 + (int) idx * elemSize + fieldOff, val);
     }
 
     public static double vecGetStructFieldF64(long ref, long idx, int elemSize, int fieldOff, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, off);
-        if (Long.compareUnsigned(idx, len) >= 0) {
-            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
-        }
-        return seg.get(DOUBLE_LE, off + 8L + idx * elemSize + fieldOff);
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong(off);
+        if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
+        return seg.getDouble(off + 8 + (int) idx * elemSize + fieldOff);
     }
 
     // -----------------------------------------------------------------------
     // Inline Strings
     // -----------------------------------------------------------------------
 
-    private static MemorySegment strSeg(int sid, GvmRuntime rt) {
+    private static ByteBuffer strSeg(int sid, GvmRuntime rt) {
         return sid == STATIC_STACK_ID ? STATIC_SEG : rt.stacks[sid];
     }
 
     public static long strConcat(long aRef, long bRef, int sid, GvmRuntime rt) {
         int aSid = (int) (aRef >>> 56);
-        long aOff = aRef & OFFSET_MASK;
+        int aOff = (int) aRef;
         int bSid = (int) (bRef >>> 56);
-        long bOff = bRef & OFFSET_MASK;
-        MemorySegment aSeg = strSeg(aSid, rt);
-        MemorySegment bSeg = strSeg(bSid, rt);
-        long aLen = aSeg.get(LONG_LE, aOff);
-        long bLen = bSeg.get(LONG_LE, bOff);
-        long total = aLen + bLen;
-        long dstOff = bump(sid, 8L + total, rt);
-        // Re-fetch segments after bump() in case arena backing segment grew
+        int bOff = (int) bRef;
+        ByteBuffer aSeg = strSeg(aSid, rt);
+        ByteBuffer bSeg = strSeg(bSid, rt);
+        int aLen = (int) aSeg.getLong(aOff);
+        int bLen = (int) bSeg.getLong(bOff);
+        int total = aLen + bLen;
+        int dstOff = (int) bump(sid, 8L + total, rt);
+        // Re-fetch buffers after bump() in case arena backing buffer grew
         aSeg = strSeg(aSid, rt);
         bSeg = strSeg(bSid, rt);
-        MemorySegment dstSeg = rt.stacks[sid];
-        dstSeg.set(LONG_LE, dstOff, total);
+        ByteBuffer dstSeg = rt.stacks[sid];
+        dstSeg.putLong(dstOff, total);
         if (aLen > 0) {
-            MemorySegment.copy(aSeg, aOff + 8L, dstSeg, dstOff + 8L, aLen);
+            dstSeg.put(dstOff + 8, aSeg, aOff + 8, aLen);
         }
         if (bLen > 0) {
-            MemorySegment.copy(bSeg, bOff + 8L, dstSeg, dstOff + 8L + aLen, bLen);
+            dstSeg.put(dstOff + 8 + aLen, bSeg, bOff + 8, bLen);
         }
-        return ((long) sid << 56) | dstOff;
+        return ((long) sid << 56) | (dstOff & 0xFFFFFFFFL);
     }
 
     public static long strLen(long ref, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        return strSeg(sid, rt).get(LONG_LE, off);
+        return strSeg(sid, rt).getLong((int) ref);
     }
 
     public static long strEq(long aRef, long bRef, GvmRuntime rt) {
         int aSid = (int) (aRef >>> 56);
-        long aOff = aRef & OFFSET_MASK;
+        int aOff = (int) aRef;
         int bSid = (int) (bRef >>> 56);
-        long bOff = bRef & OFFSET_MASK;
-        MemorySegment aSeg = strSeg(aSid, rt);
-        MemorySegment bSeg = strSeg(bSid, rt);
-        long aLen = aSeg.get(LONG_LE, aOff);
-        long bLen = bSeg.get(LONG_LE, bOff);
+        int bOff = (int) bRef;
+        ByteBuffer aSeg = strSeg(aSid, rt);
+        ByteBuffer bSeg = strSeg(bSid, rt);
+        int aLen = (int) aSeg.getLong(aOff);
+        int bLen = (int) bSeg.getLong(bOff);
         if (aLen != bLen) {
             return 0L;
         }
-        for (long i = 0; i < aLen; i++) {
-            if (aSeg.get(BYTE, aOff + 8L + i) != bSeg.get(BYTE, bOff + 8L + i)) {
+        for (int i = 0; i < aLen; i++) {
+            if (aSeg.get(aOff + 8 + i) != bSeg.get(bOff + 8 + i)) {
                 return 0L;
             }
         }
@@ -712,50 +762,50 @@ public final class GvmRuntime {
         while (cap < requestedCap) {
             cap <<= 1;
         }
-        long totalBytes = MAP_HEADER_SIZE + cap * MAP_SLOT_SIZE;
-        long off = bump(sid, totalBytes, rt);
-        MemorySegment seg = rt.stacks[sid];
-        for (long p = 0; p < totalBytes; p += 8L) {
-            seg.set(LONG_LE, off + p, 0L);
+        int totalBytes = (int) (MAP_HEADER_SIZE + cap * MAP_SLOT_SIZE);
+        int off = (int) bumpAligned(sid, totalBytes, rt);
+        ByteBuffer seg = rt.stacks[sid];
+        for (int p = 0; p < totalBytes; p += 8) {
+            seg.putLong(off + p, 0L);
         }
-        seg.set(LONG_LE, off, cap);
-        seg.set(LONG_LE, off + 8L, 0L);
-        return ((long) sid << 56) | off;
+        seg.putLong(off, cap);
+        seg.putLong(off + 8, 0L);
+        return ((long) sid << 56) | (off & 0xFFFFFFFFL);
     }
 
     public static void mapSet(long mapRef, long key, long val, GvmRuntime rt) {
         int sid = (int) (mapRef >>> 56);
-        long off = mapRef & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long cap = seg.get(LONG_LE, off);
-        long count = seg.get(LONG_LE, off + 8L);
+        int off = (int) mapRef;
+        ByteBuffer seg = rt.stacks[sid];
+        long cap = seg.getLong(off);
+        long count = seg.getLong(off + 8);
         long idx = mapHash(key, cap);
-        long firstTomb = -1L;
+        int firstTomb = -1;
         for (long i = 0; i < cap; i++) {
-            long slotOff = off + MAP_HEADER_SIZE + idx * MAP_SLOT_SIZE;
-            long state = seg.get(LONG_LE, slotOff);
+            int slotOff = off + MAP_HEADER_SIZE + (int) idx * MAP_SLOT_SIZE;
+            long state = seg.getLong(slotOff);
             if (state == 0L) {
-                long target = firstTomb >= 0L ? firstTomb : slotOff;
-                seg.set(LONG_LE, target, 1L);
-                seg.set(LONG_LE, target + 8L, key);
-                seg.set(LONG_LE, target + 16L, val);
-                seg.set(LONG_LE, off + 8L, count + 1L);
+                int target = firstTomb >= 0 ? firstTomb : slotOff;
+                seg.putLong(target, 1L);
+                seg.putLong(target + 8, key);
+                seg.putLong(target + 16, val);
+                seg.putLong(off + 8, count + 1L);
                 return;
             }
-            if (state == 1L && seg.get(LONG_LE, slotOff + 8L) == key) {
-                seg.set(LONG_LE, slotOff + 16L, val);
+            if (state == 1L && seg.getLong(slotOff + 8) == key) {
+                seg.putLong(slotOff + 16, val);
                 return;
             }
-            if (state == 2L && firstTomb < 0L) {
+            if (state == 2L && firstTomb < 0) {
                 firstTomb = slotOff;
             }
             idx = (idx + 1L) & (cap - 1L);
         }
-        if (firstTomb >= 0L) {
-            seg.set(LONG_LE, firstTomb, 1L);
-            seg.set(LONG_LE, firstTomb + 8L, key);
-            seg.set(LONG_LE, firstTomb + 16L, val);
-            seg.set(LONG_LE, off + 8L, count + 1L);
+        if (firstTomb >= 0) {
+            seg.putLong(firstTomb, 1L);
+            seg.putLong(firstTomb + 8, key);
+            seg.putLong(firstTomb + 16, val);
+            seg.putLong(off + 8, count + 1L);
             return;
         }
         throw new RuntimeException("Inline DataStack HashMap full (capacity=" + cap + ")");
@@ -763,18 +813,18 @@ public final class GvmRuntime {
 
     public static long mapGet(long mapRef, long key, GvmRuntime rt) {
         int sid = (int) (mapRef >>> 56);
-        long off = mapRef & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long cap = seg.get(LONG_LE, off);
+        int off = (int) mapRef;
+        ByteBuffer seg = rt.stacks[sid];
+        long cap = seg.getLong(off);
         long idx = mapHash(key, cap);
         for (long i = 0; i < cap; i++) {
-            long slotOff = off + MAP_HEADER_SIZE + idx * MAP_SLOT_SIZE;
-            long state = seg.get(LONG_LE, slotOff);
+            int slotOff = off + MAP_HEADER_SIZE + (int) idx * MAP_SLOT_SIZE;
+            long state = seg.getLong(slotOff);
             if (state == 0L) {
                 return 0L;
             }
-            if (state == 1L && seg.get(LONG_LE, slotOff + 8L) == key) {
-                return seg.get(LONG_LE, slotOff + 16L);
+            if (state == 1L && seg.getLong(slotOff + 8) == key) {
+                return seg.getLong(slotOff + 16);
             }
             idx = (idx + 1L) & (cap - 1L);
         }
@@ -783,26 +833,25 @@ public final class GvmRuntime {
 
     public static long mapLen(long mapRef, GvmRuntime rt) {
         int sid = (int) (mapRef >>> 56);
-        long off = mapRef & OFFSET_MASK;
-        return rt.stacks[sid].get(LONG_LE, off + 8L);
+        return rt.stacks[sid].getLong((int) mapRef + 8);
     }
 
     public static void mapDelete(long mapRef, long key, GvmRuntime rt) {
         int sid = (int) (mapRef >>> 56);
-        long off = mapRef & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long cap = seg.get(LONG_LE, off);
-        long count = seg.get(LONG_LE, off + 8L);
+        int off = (int) mapRef;
+        ByteBuffer seg = rt.stacks[sid];
+        long cap = seg.getLong(off);
+        long count = seg.getLong(off + 8);
         long idx = mapHash(key, cap);
         for (long i = 0; i < cap; i++) {
-            long slotOff = off + MAP_HEADER_SIZE + idx * MAP_SLOT_SIZE;
-            long state = seg.get(LONG_LE, slotOff);
+            int slotOff = off + MAP_HEADER_SIZE + (int) idx * MAP_SLOT_SIZE;
+            long state = seg.getLong(slotOff);
             if (state == 0L) {
                 return;
             }
-            if (state == 1L && seg.get(LONG_LE, slotOff + 8L) == key) {
-                seg.set(LONG_LE, slotOff, 2L);
-                seg.set(LONG_LE, off + 8L, count - 1L);
+            if (state == 1L && seg.getLong(slotOff + 8) == key) {
+                seg.putLong(slotOff, 2L);
+                seg.putLong(off + 8, count - 1L);
                 return;
             }
             idx = (idx + 1L) & (cap - 1L);
@@ -815,21 +864,20 @@ public final class GvmRuntime {
 
     public static long unionPack(long srcRef, int sid, int unionSize, int tag, int srcSize, GvmRuntime rt) {
         int srcSid = (int) (srcRef >>> 56);
-        long srcOff = srcRef & OFFSET_MASK;
-        long dstOff = bump(sid, unionSize, rt);
-        MemorySegment dstSeg = rt.stacks[sid];
-        for (long p = 0; p < unionSize; p += 8L) {
-            dstSeg.set(LONG_LE, dstOff + p, 0L);
+        int srcOff = (int) srcRef;
+        int dstOff = (int) bumpAligned(sid, unionSize, rt);
+        ByteBuffer dstSeg = rt.stacks[sid];
+        for (int p = 0; p < unionSize; p += 8) {
+            dstSeg.putLong(dstOff + p, 0L);
         }
-        dstSeg.set(LONG_LE, dstOff, tag);
-        MemorySegment.copy(rt.stacks[srcSid], srcOff, dstSeg, dstOff + 8L, srcSize);
-        return ((long) sid << 56) | dstOff;
+        dstSeg.putLong(dstOff, tag);
+        dstSeg.put(dstOff + 8, rt.stacks[srcSid], srcOff, srcSize);
+        return ((long) sid << 56) | (dstOff & 0xFFFFFFFFL);
     }
 
     public static long unionTag(long ref, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        return rt.stacks[sid].get(LONG_LE, off);
+        return rt.stacks[sid].getLong((int) ref);
     }
 
     // -----------------------------------------------------------------------
@@ -863,14 +911,14 @@ public final class GvmRuntime {
 
     public static void printVecI64(long ref, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        long len = seg.get(LONG_LE, off);
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        long len = seg.getLong(off);
         StringBuilder sb = new StringBuilder();
         sb.append('[');
-        for (long i = 0; i < len; i++) {
+        for (int i = 0; i < len; i++) {
             if (i > 0) sb.append(", ");
-            sb.append(seg.get(LONG_LE, off + 8L + (i << 3)));
+            sb.append(seg.getLong(off + 8 + (i << 3)));
         }
         sb.append(']');
         System.out.println(sb.toString());
@@ -881,46 +929,46 @@ public final class GvmRuntime {
     // -----------------------------------------------------------------------
 
     public static long copyLongArrayToStack(long[] arr, int sid, GvmRuntime rt) {
-        long off = bump(sid, 8L + ((long) arr.length << 3), rt);
-        MemorySegment seg = rt.stacks[sid];
-        seg.set(LONG_LE, off, arr.length);
+        int off = (int) bumpAligned(sid, 8L + ((long) arr.length << 3), rt);
+        ByteBuffer seg = rt.stacks[sid];
+        seg.putLong(off, arr.length);
         for (int i = 0; i < arr.length; i++) {
-            seg.set(LONG_LE, off + 8L + ((long) i << 3), arr[i]);
+            seg.putLong(off + 8 + (i << 3), arr[i]);
         }
-        return ((long) sid << 56) | off;
+        return ((long) sid << 56) | (off & 0xFFFFFFFFL);
     }
 
     public static long[] copyVecI64ToJava(long ref, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = rt.stacks[sid];
-        int len = (int) seg.get(LONG_LE, off);
+        int off = (int) ref;
+        ByteBuffer seg = rt.stacks[sid];
+        int len = (int) seg.getLong(off);
         long[] out = new long[len];
         for (int i = 0; i < len; i++) {
-            out[i] = seg.get(LONG_LE, off + 8L + ((long) i << 3));
+            out[i] = seg.getLong(off + 8 + (i << 3));
         }
         return out;
     }
 
     public static long copyStrToStack(String s, int sid, GvmRuntime rt) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
-        long off = bump(sid, 8L + bytes.length, rt);
-        MemorySegment seg = rt.stacks[sid];
-        seg.set(LONG_LE, off, bytes.length);
+        int off = (int) bump(sid, 8L + bytes.length, rt);
+        ByteBuffer seg = rt.stacks[sid];
+        seg.putLong(off, bytes.length);
         for (int i = 0; i < bytes.length; i++) {
-            seg.set(BYTE, off + 8L + i, bytes[i]);
+            seg.put(off + 8 + i, bytes[i]);
         }
-        return ((long) sid << 56) | off;
+        return ((long) sid << 56) | (off & 0xFFFFFFFFL);
     }
 
     public static String copyStrToJava(long ref, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
-        long off = ref & OFFSET_MASK;
-        MemorySegment seg = strSeg(sid, rt);
-        int len = (int) seg.get(LONG_LE, off);
+        int off = (int) ref;
+        ByteBuffer seg = strSeg(sid, rt);
+        int len = (int) seg.getLong(off);
         byte[] bytes = new byte[len];
         for (int i = 0; i < len; i++) {
-            bytes[i] = seg.get(BYTE, off + 8L + i);
+            bytes[i] = seg.get(off + 8 + i);
         }
         return new String(bytes, StandardCharsets.UTF_8);
     }

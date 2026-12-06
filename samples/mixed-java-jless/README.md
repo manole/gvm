@@ -31,7 +31,7 @@ samples/mixed-java-jless/
 2. `--emit-stubs` writes lightweight `.java` API stubs (`build/generated-stubs/`) for IDE autocomplete and two-phase builds.
 3. **`javac`** compiles `src/main/java/com/example/app/App.java` with `build/classes` on its classpath — no `javac` plugins or patches needed.
 4. **`GvmScopeOptimizer`** analyzes compiled `.java` bytecode using JDK 25's `java.lang.classfile` API, performs inter-procedural borrow-safe helper synthesis (`populateTree$gvm`), verifies `@ZeroGc` methods, and scalar-replaces non-escaping `JLRBTree`/`JLHashMap` locals onto pooled zero-GC arenas (`0 B` heap) while leaving escaping instances on `Arena.ofAuto()`.
-5. **`java`** runs `com.example.app.App` on HotSpot with `gvm.runtime.{GvmRuntime, GvmArena, GvmManaged, ZeroGc}` providing auto-growing off-heap `MemorySegment` Data Stacks.
+5. **`java`** runs `com.example.app.App` on HotSpot with `gvm.runtime.{GvmRuntime, GvmArena, GvmManaged, ZeroGc}` providing auto-growing off-heap `DirectByteBuffer` Data Stacks.
 
 ## Run Immediately (No Gradle/Maven Required)
 

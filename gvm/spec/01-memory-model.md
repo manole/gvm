@@ -16,7 +16,7 @@ Every GVM thread owns three disjoint memory regions:
 +-------------------------------------------------------------------+
 | 2. Dynamic Data Stack Pool (per thread)                             |
 |    - Scratch stacks: S0..S31 (up to 32 lazily-allocated off-heap    |
-|      MemorySegments / OS mmap() reservations; Python VM uses 8)     |
+|      native-order DirectByteBuffers, 8 MiB each)                    |
 |    - Confined / pooled GvmArena slots: S32..S251 (220 auto-growing  |
 |      off-heap arenas per thread; pooled up to 16 warm per thread)   |
 |    - Ephemeral auto-GC arena mount slot: S252 (Arena.ofAuto() for   |
@@ -52,7 +52,7 @@ Every reference on the operand stack or in locals is a single packed **64-bit in
 * `stack_id ∈ [32, 251]`: attached confined (`GvmArena.open()`) or per-thread pooled (`GvmArena.acquirePooled()`) auto-growing off-heap Data Stacks.
 * `stack_id = 252`: ephemeral mount slot for `GvmArena.openAuto()` (`Arena.ofAuto()`), bound per call and unbound on exit so `GvmRuntime` holds zero strong references to escaping collections.
 * `stack_id = 0xFE`: Static Read-Only Segment (`'static` lifetime).
-* **Stable Relative Handles & Auto-Growth:** Because every reference stores a base-relative `(stack_id, byte_offset)` pair rather than an absolute pointer, off-heap `GvmArena` segments transparently **auto-grow 2×** on overflow (`MemorySegment.copy`) while keeping 100% of existing handles valid.
+* **Stable Relative Handles & Auto-Growth:** Because every reference stores a base-relative `(stack_id, byte_offset)` pair rather than an absolute pointer, off-heap `GvmArena` slabs transparently **auto-grow 2×** on overflow (`ByteBuffer.put`) while keeping 100% of existing handles valid.
 
 ---
 

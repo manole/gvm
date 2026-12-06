@@ -1,0 +1,94 @@
+package com.example.clbg;
+
+import java.util.ArrayList;
+
+// Computer Language Benchmarks Game (CLBG): binary-trees in zero-GC .jless.
+// Allocates and traverses full binary trees (16-byte inline TreeNode structs) on off-heap Data Stacks
+// with 0 B JVM heap allocation, 0 GC pauses, and O(1) RESET teardown per tree, while keeping the
+// long-lived tree resident across all depth iterations per official CLBG rules.
+
+public class JLBinaryTrees {
+    static class TreeNode {
+        long left;
+        long right;
+
+        TreeNode(long left, long right) {
+            this.left = left;
+            this.right = right;
+        }
+    }
+
+    static long itemCheck(ArrayList<TreeNode> nodes, long idx) {
+        TreeNode n = nodes.get(idx);
+        long l = n.left;
+        if (l < 0) {
+            return 1;
+        }
+        return 1 + itemCheck(nodes, l) + itemCheck(nodes, n.right);
+    }
+
+    static long pow2(long exp) {
+        long res = 1;
+        for (long i = 0; i < exp; i++) {
+            res = res * 2;
+        }
+        return res;
+    }
+
+    // Level-order single-pass allocation of a full binary tree of depth `depth`:
+    // Every node is genuinely allocated in `nodes` with its real `left`/`right` child links, then recursively checked.
+    public static long buildAndCheckOne(long depth) {
+        ArrayList<TreeNode> nodes = new ArrayList<>();
+        long internalCount = pow2(depth) - 1;
+        for (long p = 0; p < internalCount; p++) {
+            long child = p * 2 + 1;
+            nodes.add(new TreeNode(child, child + 1));
+        }
+        long leafCount = internalCount + 1;
+        for (long i = 0; i < leafCount; i++) {
+            nodes.add(new TreeNode(-1, -1));
+        }
+        return itemCheck(nodes, 0);
+    }
+
+    public static long runDepthLoop(long depth, long iterations) {
+        long check = 0;
+        for (long i = 0; i < iterations; i++) {
+            check += buildAndCheckOne(depth);
+        }
+        return check;
+    }
+
+    // Full CLBG binary-trees benchmark: stretch tree + long-lived tree + all depth loops
+    public static long runFullBenchmark(long n) {
+        long minDepth = 4;
+        long maxDepth = n;
+        if (minDepth + 2 > maxDepth) {
+            maxDepth = minDepth + 2;
+        }
+        long stretchDepth = maxDepth + 1;
+        long totalCheck = buildAndCheckOne(stretchDepth);
+
+        // Build long-lived tree of depth maxDepth and keep it alive across all depth loops
+        ArrayList<TreeNode> longLived = new ArrayList<>();
+        long internalCount = pow2(maxDepth) - 1;
+        for (long p = 0; p < internalCount; p++) {
+            long child = p * 2 + 1;
+            longLived.add(new TreeNode(child, child + 1));
+        }
+        long leafCount = internalCount + 1;
+        for (long i = 0; i < leafCount; i++) {
+            longLived.add(new TreeNode(-1, -1));
+        }
+
+        // Allocate & discard short-lived trees across depths [minDepth..maxDepth] step 2
+        for (long depth = minDepth; depth <= maxDepth; depth += 2) {
+            long iterations = pow2(maxDepth - depth + minDepth);
+            totalCheck += runDepthLoop(depth, iterations);
+        }
+
+        // Finally verify the long-lived tree survived intact
+        totalCheck += itemCheck(longLived, 0);
+        return totalCheck;
+    }
+}

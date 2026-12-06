@@ -1410,6 +1410,18 @@ public final class Codegen {
                 return ValueType.voidType();
             }
 
+            // Math.sqrt(double)
+            if (expr.target() instanceof IdentExpr id
+                    && id.name().equals("Math")
+                    && expr.method().equals("sqrt")
+                    && expr.args().size() == 1) {
+                ValueType vt = compileExpr(expr.args().get(0), -1, avoid);
+                if (vt.kind() == TypeKind.I64) emit(Op.I64_TO_F64);
+                else if (vt.kind() != TypeKind.F64) throw new CompileException("Line " + expr.line() + ": Math.sqrt expects numeric argument");
+                emit(Op.FSQRT);
+                return ValueType.f64();
+            }
+
             // Static method call: ClassName.method(...)
             if (expr.target() instanceof IdentExpr id && lookupOptional(id.name()) == null
                     && staticMethods.containsKey(id.name() + "#" + expr.method())) {

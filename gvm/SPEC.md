@@ -15,8 +15,8 @@ A GVM thread owns **zero heap memory**. All runtime state lives in three regions
 |    - Uniform 64-bit operand stack slots                           |
 +-------------------------------------------------------------------+
 | 2. Dynamic Data Stack Pool (per thread)                             |
-|    - Scratch stacks: S0..S31 (up to 32, lazily allocated via        |
-|      OS mmap() / off-heap MemorySegment; Python ref VM uses 8)      |
+|    - Scratch stacks: S0..S31 (up to 32, lazily allocated off-heap   |
+|      native-order DirectByteBuffers, 8 MiB each)                    |
 |    - Long-lived / pooled GvmArena slots: S32..S251 (220 confined /  |
 |      pooled auto-growing off-heap arenas per thread)                |
 |    - Ephemeral auto-GC arena mount slot: S252 (Arena.ofAuto(),      |
@@ -233,7 +233,7 @@ FrameState  = (stack, locals, mark_depths[num_regions], open_vecs[num_regions])
 
 ### Fundamental Zero-GC Restrictions (Statically Rejected)
 * **No inner-scope reference escapes** into outer variables or static fields (`CompileError: lifetime escape violation`).
-* **No recursive object references or collection fields inside value classes** (use flat `ArrayList<Node>` arenas with `long` indices instead—see `examples/RBTree.java` and `samples/mixed-java-jless/`).
+* **No recursive object references or collection fields inside value classes** (use flat `ArrayList<Node>` arenas with `long` indices instead—see `samples/mixed-java-jless/` and `samples/clbg/`).
 * **No `add()` on non-owning `ArrayList`s** (lists must own an open Data Stack tip or belong to an explicitly passed `GvmArena`).
 * **Bounded concurrent open containers** (up to 32 scratch stacks + 221 live `GvmArena`s per thread on the JVM backend).
 * **No open `Object` boxing / reflection / dynamic classloading** or detached threads sharing mutable object references.

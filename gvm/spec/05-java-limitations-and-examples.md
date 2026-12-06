@@ -1,6 +1,6 @@
 # 05 — `.jless` / Java Language Limitations & Code Examples
 
-GVM runs zero-GC Java (`.jless`) without a heap allocator, tracing garbage collector, or reference counter by compiling a **region-safe subset of Java** onto off-heap `MemorySegment` / `mmap` Data Stacks with load-time lifetime verification. This document details the **fundamental zero-GC architectural limits**, the **current v0.2 compiler limits**, **instance & `.class` distribution tradeoffs**, and side-by-side **rejected vs. valid `.jless` code examples**.
+GVM runs zero-GC Java (`.jless`) without a heap allocator, tracing garbage collector, or reference counter by compiling a **region-safe subset of Java** onto off-heap `DirectByteBuffer` Data Stacks with load-time lifetime verification. This document details the **fundamental zero-GC architectural limits**, the **current v0.2 compiler limits**, **instance & `.class` distribution tradeoffs**, and side-by-side **rejected vs. valid `.jless` code examples**.
 
 ---
 
@@ -196,10 +196,9 @@ final class OffsetRule implements Rule {
 # Build & run all generic collections, GvmArena tests, and CPU/memory benchmarks on HotSpot JVM
 ./samples/mixed-java-jless/build.sh -Xmx128m
 
-# Run Python reference VM examples & inspect bytecode
-python3 -m gvm.cli gvm/examples/Demo.java --disasm --stats
-python3 -m gvm.cli gvm/examples/RBTree.java --stats
+# Build & run official-checksum CLBG binary-trees & n-body benchmarks under G1GC and ZGC
+./samples/clbg/build.sh
 
-# Run the full 21-test suite
+# Run the full end-to-end test suite (pure-Java JlessCompiler, Verifier & GvmScopeOptimizer)
 python3 -m unittest discover -s gvm/tests -v
 ```

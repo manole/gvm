@@ -1,8 +1,7 @@
 # 04 — `.jless` / Java-to-GVM Compiler, Monomorphization, Region Inference & Roadmap
 
-GVM provides two compiler implementations targeting the verified zero-GC GVM bytecode IR:
-* **Pure-Java `.jless` → JVM `.class` compiler (`gvm/compiler/`):** `Parser.java`, `Monomorphizer.java`, `Codegen.java`, `Verifier.java`, `JvmClassEmitter.java`, `JlessCompiler.java`, and **`GvmScopeOptimizer.java`** (compiles `.jless` directly to HotSpot `.class` binaries with `GvmManaged` arena-free APIs, user-defined generics, package resolution, `--emit-stubs`, and automatic JDK 25 bytecode escape analysis & zero-GC scope injection for `.java` callers).
-* **Python reference compiler (`gvm/java_compiler.py` + `gvm/jvm_backend.py`):** Compiles `.java`/`.jless` to `.gvm` binaries (for the `mmap` Python interpreter) or `.class` files.
+GVM compiles `.jless` source directly to verified zero-GC GVM bytecode IR and standard JVM `.class` binaries via its pure-Java toolchain in `gvm/compiler/`:
+* **Pure-Java `.jless` → JVM `.class` compiler (`gvm/compiler/`):** `Bytecode.java`, `Parser.java`, `Monomorphizer.java`, `Codegen.java`, `Verifier.java`, `JvmClassEmitter.java`, `JlessCompiler.java`, and **`GvmScopeOptimizer.java`** (compiles `.jless` directly to HotSpot `.class` binaries with `GvmManaged` arena-free APIs, user-defined generics, package resolution, `--emit-stubs`, and automatic JDK 25 bytecode escape analysis & zero-GC scope injection for `.java` callers).
 
 ---
 

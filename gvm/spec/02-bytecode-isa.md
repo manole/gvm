@@ -40,6 +40,7 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 | :--- | :--- | :--- | :--- |
 | `0x50`–`0x53` | `FADD`, `FSUB`, `FMUL`, `FDIV` | `[ a, b -> f64 ]` | `FDIV` traps on `b == 0.0` |
 | `0x54` | `FNEG` | `[ a -> -a ]` | `f64` negation |
+| `0x5D` | `FSQRT` | `[ a -> sqrt(a) ]` | IEEE-754 square root (`Math.sqrt`) |
 | `0x55`–`0x5A` | `FEQ`, `FNEQ`, `FLT`, `FLE`, `FGT`, `FGE` | `[ a, b -> bool ]` | IEEE-754 comparisons |
 | `0x5B` | `I64_TO_F64` | `[ i64 -> f64 ]` | Convert `i64` to `f64` |
 | `0x5C` | `F64_TO_I64` | `[ f64 -> i64 ]` | Truncate `f64` toward zero to `i64` |

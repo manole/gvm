@@ -1,7 +1,7 @@
 package gvm.runtime;
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * First-class off-heap arena supporting three automatic/explicit lifecycle modes:
@@ -11,22 +11,22 @@ import java.lang.foreign.MemorySegment;
  * 2. Pooled scope arena (`GvmArena.acquirePooled()` / `releasePooled()`): automatically injected
  *    by `GvmScopeOptimizer` for non-escaping locals in regular Java. Zero JVM heap allocation,
  *    zero native malloc/free after warmup, O(1) reset on scope exit.
- * 3. Auto-GC off-heap arena (`GvmArena.openAuto()`): backed by FFM `Arena.ofAuto()`. Used
- *    automatically when a `.jless` collection escapes to a heap field, return value, or collection.
- *    All elements stay 100% off-heap (auto-growing slab), unlimited live instances via ephemeral
- *    slot binding (S252), cross-thread handoff safe, and automatically freed by the JVM GC with
- *    zero manual `close()`.
+ * 3. Auto-GC off-heap arena (`GvmArena.openAuto()`): backed by direct off-heap `ByteBuffer`
+ *    memory. Used automatically when a `.jless` collection escapes to a heap field, return value,
+ *    or collection. All elements stay 100% off-heap (auto-growing slab), unlimited live instances
+ *    via ephemeral slot binding (S252), cross-thread handoff safe, and automatically reclaimed
+ *    by the JVM GC with zero manual `close()`.
  */
 public final class GvmArena implements AutoCloseable {
     public static final long DEFAULT_ARENA_BYTES = 64L * 1024L;
     public static final long INITIAL_AUTO_BYTES = 16L * 1024L;
     public static final long INITIAL_POOLED_BYTES = 64L * 1024L;
+    private static final long MAX_DIRECT_BYTES = Integer.MAX_VALUE - 7L;
 
     private final boolean autoManaged;
     private final boolean pooled;
     private final GvmRuntime ownerRuntime; // null for autoManaged (binds to calling thread's runtime)
-    private Arena nativeArena;
-    private MemorySegment segment;
+    private ByteBuffer buffer;
     private long capacity;
     private final int stackId;
     private boolean closed;
@@ -37,27 +37,32 @@ public final class GvmArena implements AutoCloseable {
     private long savedOpenVecHdr = -1L;
     private long savedOpenVecLen = 0L;
 
+    private static ByteBuffer allocDirect(long cap) {
+        if (cap > MAX_DIRECT_BYTES) {
+            throw new OutOfMemoryError("GvmArena exceeds 2 GiB direct buffer limit: " + cap);
+        }
+        return ByteBuffer.allocateDirect((int) cap).order(ByteOrder.nativeOrder());
+    }
+
     // Constructor for confined (explicit or pooled) arenas
     GvmArena(GvmRuntime rt, long initialBytes, boolean pooled) {
         long cap = Math.max(4096L, (initialBytes + 7L) & ~7L);
         this.autoManaged = false;
         this.pooled = pooled;
         this.ownerRuntime = rt;
-        this.nativeArena = Arena.ofConfined();
-        this.segment = nativeArena.allocate(cap, 8);
+        this.buffer = allocDirect(cap);
         this.capacity = cap;
-        this.stackId = rt.attachArena(this, segment, cap);
+        this.stackId = rt.attachArena(this, buffer, cap);
         this.closed = false;
     }
 
-    // Constructor for auto-GC off-heap arenas (`Arena.ofAuto()`)
+    // Constructor for auto-GC off-heap arenas
     private GvmArena(long initialBytes) {
         long cap = Math.max(4096L, (initialBytes + 7L) & ~7L);
         this.autoManaged = true;
         this.pooled = false;
         this.ownerRuntime = null;
-        this.nativeArena = Arena.ofAuto();
-        this.segment = nativeArena.allocate(cap, 8);
+        this.buffer = allocDirect(cap);
         this.capacity = cap;
         this.stackId = GvmRuntime.AUTO_STACK_ID;
         this.closed = false;
@@ -72,7 +77,7 @@ public final class GvmArena implements AutoCloseable {
     }
 
     /**
-     * Opens a GC-managed off-heap arena backed by `Arena.ofAuto()`.
+     * Opens a GC-managed off-heap arena.
      * Never requires manual `close()`, supports unlimited live instances, and auto-grows on demand.
      */
     public static GvmArena openAuto() {
@@ -142,7 +147,7 @@ public final class GvmArena implements AutoCloseable {
     /**
      * Hot-path exit hook emitted into .jless arena bridges.
      * - Confined/pooled: no-op (eliminated by HotSpot C2).
-     * - Auto-managed: snapshots updated cursor/segment and unbinds AUTO_STACK_ID so GvmRuntime
+     * - Auto-managed: snapshots updated cursor/buffer and unbinds AUTO_STACK_ID so GvmRuntime
      *   retains zero strong references to this arena.
      */
     public void leave(GvmRuntime rt) {
@@ -152,38 +157,24 @@ public final class GvmArena implements AutoCloseable {
     }
 
     /**
-     * Transparently grows this arena's backing off-heap segment (2x) while preserving all
+     * Transparently grows this arena's backing off-heap buffer (2x) while preserving all
      * existing relative handles (`(sid << 56) | offset`).
      */
     void grow(long minBytes, GvmRuntime rt) {
         long newCap = Math.max(capacity * 2L, (minBytes + 4095L) & ~4095L);
         long liveBytes = rt.sp[stackId];
-        if (autoManaged) {
-            Arena newNat = Arena.ofAuto();
-            MemorySegment newSeg = newNat.allocate(newCap, 8);
-            if (liveBytes > 0) {
-                MemorySegment.copy(segment, 0L, newSeg, 0L, liveBytes);
-            }
-            this.nativeArena = newNat;
-            this.segment = newSeg;
-            this.capacity = newCap;
-        } else {
-            Arena newNat = Arena.ofConfined();
-            MemorySegment newSeg = newNat.allocate(newCap, 8);
-            if (liveBytes > 0) {
-                MemorySegment.copy(segment, 0L, newSeg, 0L, liveBytes);
-            }
-            this.nativeArena.close();
-            this.nativeArena = newNat;
-            this.segment = newSeg;
-            this.capacity = newCap;
+        ByteBuffer newBuf = allocDirect(newCap);
+        if (liveBytes > 0) {
+            newBuf.put(0, buffer, 0, (int) liveBytes);
         }
-        rt.stacks[stackId] = this.segment;
+        this.buffer = newBuf;
+        this.capacity = newCap;
+        rt.stacks[stackId] = this.buffer;
         rt.stackCapacities[stackId] = this.capacity;
     }
 
     // Package-private helpers for ephemeral auto-arena mount/unmount on S252
-    MemorySegment segment() { return segment; }
+    ByteBuffer segment() { return buffer; }
     long capacity() { return capacity; }
     long savedSp() { return savedSp; }
     long savedPeak() { return savedPeak; }
@@ -261,8 +252,8 @@ public final class GvmArena implements AutoCloseable {
             closed = true;
             if (!autoManaged) {
                 ownerRuntime.detachArena(stackId);
-                nativeArena.close();
             }
+            this.buffer = null;
         }
     }
 

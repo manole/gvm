@@ -32,10 +32,11 @@ src/main/jless/com/example/zerogc/*.jless
 ### Key Codegen Optimizations in [`JvmClassEmitter.java`](../compiler/JvmClassEmitter.java)
 * **Packed 64-Bit Refs as Plain JVM `long`s:** Every GVM `ref<r, T>` is a raw JVM `long` (`(stack_id << 56) | byte_offset`) — zero Java wrapper objects and zero GC tracing.
 * **Emplace-at-Tip & Constructor Inlining (`Codegen.java`):** `list.add(new T(...))` emits `VEC_EMPLACE_STRUCT` and recursively inlines trivial field-initializing constructors directly onto the vector tip (zero temporary struct, zero zero-fill, zero `COPY_STRUCT`, zero per-iteration `MARK`/`RESET`).
-* **Hoisted `MemorySegment`s & Aligned Layouts:** Each accessed region's `MemorySegment` is hoisted into a JVM local variable at function entry (reloaded only after allocating opcodes/callees), and `GvmRuntime` uses aligned `ValueLayout.JAVA_LONG`/`JAVA_DOUBLE` via `*Seg` helpers—eliminating `rt.stacks[sid]` array reloads inside hot loops so HotSpot C2 hoists FFM liveness/bounds checks.
-* **Compare-and-Branch & Indexed-Access Peephole Fusion:** Adjacent `EQ`/`NEQ`/`LT`/`LE`/`GT`/`GE` + `JMP_IF_FALSE` fuse into 4-byte `LCMP + IFxx` (1 branch instead of 3), and both `VEC_GET_ELEM_REF + GET_FIELD` and `VEC_GET_ELEM_REF + <val> + SET_FIELD` fuse into single `vecGetStructFieldSeg` / `vecSetStructFieldSeg` calls—shrinking bytecode into HotSpot C2's inlining budget.
+* **Hoisted `DirectByteBuffer`s & Deferred Vector Length Flushes:** Each accessed region's off-heap `ByteBuffer` is hoisted into a JVM local variable at function entry (reloaded only for growable `fn.arenaRegion` slots—never fixed scratch stacks `S0..S31`). Using native-order `ByteBuffer.allocateDirect` avoids FFM's `ScopedMemoryAccess` / `VarHandle` IR expansion (~15 vs. ~250 C2 IR nodes/access), lets HotSpot C2 apply `int` Range Check Elimination with zero-mask `(int) ref` offsets, emits direct `ByteBuffer.getLong`/`getDouble` for `GET_FIELD` and `VEC_LEN`, and defers open-vector header length writes (`vecEmplaceStructNoFlush` / `vecPush*NoFlush`) until `vecClose` whenever no read observes the open vector.
+* **Hoisted `vecLen` Registers & Self-Recursive `$fast` Entry Stubs:** For non-allocating functions, immutable `ArrayList` parameter lengths are hoisted once into CPU registers (`*Len` runtime helpers) so C2 avoids `RawPtr` aliasing reloads and hoists bounds checks out of loops; pure self-recursive non-allocating helpers (such as CLBG `itemCheck`) load `ByteBuffer` and `vecLen` once in an entry stub and pass them directly across all recursive calls (`_gvm$fn$fast`).
+* **Compare-and-Branch & Indexed-Access Peephole Fusion:** Adjacent `EQ`/`NEQ`/`LT`/`LE`/`GT`/`GE` + `JMP_IF_FALSE` fuse into 4-byte `LCMP + IFxx` (1 branch instead of 3), and both `VEC_GET_ELEM_REF + GET_FIELD` and `VEC_GET_ELEM_REF + <val> + SET_FIELD` fuse into single `vecGetStructField*` / `vecSetStructField*` calls—shrinking bytecode into HotSpot C2's inlining budget.
 * **Zero-Branch `$pooled` Bridges:** For compiler-verified local pooled arenas (`GvmScopeOptimizer`), `JvmClassEmitter` emits `<op>$pooled` bridges that skip `isAutoManaged`, `validateRef`, and `try/finally` `leave`.
-* **Zero-Shuffle `invokestatic` Calls & Primitive `int` Region Maps:** `GvmRuntime`/`MemorySegment` is always the *last* parameter (matching GVM's operand stack 1-to-1), and concrete Data Stack IDs (`r0, r1, ...`) are passed as primitive `int`s with zero array allocation.
+* **Zero-Shuffle `invokestatic` Calls & Primitive `int` Region Maps:** `GvmRuntime`/`ByteBuffer` is always the *last* parameter (matching GVM's operand stack 1-to-1), and concrete Data Stack IDs (`r0, r1, ...`) are passed as primitive `int`s with zero array allocation.
 
 ---
 
@@ -43,7 +44,7 @@ src/main/jless/com/example/zerogc/*.jless
 
 ### Dynamic Virtual Stack Pool ([`GvmRuntime.java`](../runtime/GvmRuntime.java))
 Each thread owns a `ThreadLocal<GvmRuntime>` managing up to **253 Data Stacks** (`stack_id` `0..252`; `0xFE` = shared `'static` string pool):
-* **`S0..S31` (32 transient scratch stacks):** Lazily backed by confined off-heap `MemorySegment`s (`64 MiB` each, OS-paged on demand). First 4 pre-allocated for hot paths; functions opening > 8 concurrent lists automatically scale up to 32 stacks.
+* **`S0..S31` (32 transient scratch stacks):** Lazily backed by native-order off-heap `DirectByteBuffer` slabs (`8 MiB` each, OS-paged on demand). First 2 pre-allocated for hot paths; functions opening > 8 concurrent lists automatically scale up to 32 stacks.
 * **`S32..S251` (220 confined / pooled `GvmArena` slots):** Attached dynamically on `GvmArena.open()` or `GvmArena.acquirePooled()`, auto-growing 2× on demand (`64 KiB` initial default). Up to 16 warm pooled arenas (capped at `16 MiB` each via `MAX_RETAINED_POOLED_BYTES` so rare large spikes are immediately returned to the OS) are retained per thread for O(1) reuse (`sp = 0`) with **0 B JVM heap allocation** and **0 native `malloc`/`free`**.
 * **`S252` (ephemeral `Arena.ofAuto()` mount slot):** Temporarily binds an escaping `GvmArena.openAuto()` (`16 KiB` initial, auto-growing 2×) for the duration of a single `.jless` call and unbinds on exit (`try/finally`), so `GvmRuntime` retains **zero strong references** — supporting **unlimited live instances** and **cross-thread handoff** with automatic JVM GC teardown.
 
@@ -116,7 +117,7 @@ src/main/
 | Dimension | Classic Goose Model | GVM / `.jless` |
 | :--- | :--- | :--- |
 | **Memory Discipline** | Multi-stack bump allocation, $O(1)$ `RESET`, flat pointer-free inline layouts | Identical core discipline |
-| **Execution Target** | Native AOT machine code with raw OS `mmap` pointers | JVM `.class` bytecode over off-heap `MemorySegment` for gradual Java migration |
+| **Execution Target** | Native AOT machine code with raw OS `mmap` pointers | JVM `.class` bytecode over off-heap `DirectByteBuffer` slabs for gradual Java migration |
 | **References** | Raw native pointers | Packed 64-bit `(stack_id << 56 \| offset)` handles |
 | **Stack Pool** | Dynamic per-container virtual stacks | 32 lazy scratch stacks + 220 confined/pooled auto-growing `GvmArena` slots + ephemeral `S252` `Arena.ofAuto()` mount |
 | **Verification** | Source-level compiler checking | Source checking + independent JVM-style **load-time bytecode verifier** |
@@ -130,21 +131,27 @@ Measured via `./samples/mixed-java-jless/build.sh -Xmx128m` on **OpenJDK 25.0.5.
 
 | Benchmark | Implementation | Avg ms | P99 ms | ThrCPU ms | ProcCPU ms | JVM Heap | GCs (ms) | Off-Heap Peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1. JLArrayList\<Point\>** (100k × 20) | **JLArrayList.jless** | **1.541** | **1.802** | 30.8 | **40.0** | **0 B** | **0 (0)** | 3.05 MB |
-| | `java.util.ArrayList<Point>` | 2.629 | 8.521 | **19.8** | 90.0 | 154.13 MB | 14 (31) | — |
-| **2. JLLinkedList\<Point\>** (100k × 20) | **JLLinkedList.jless** | **1.963** | **2.607** | 39.2 | **80.0** | **0 B** | **0 (0)** | 2.29 MB |
-| | `java.util.LinkedList<Point>` | 3.451 | 14.350 | **24.6** | 120.0 | 106.81 MB | 12 (44) | — |
-| **3. JLHashMap\<Long, Point\>** (50k × 20) | **JLHashMap.jless** | **3.592** | **6.783** | 71.7 | **110.0** | **0 B** | **0 (0)** | 3.05 MB |
-| | `java.util.HashMap<L, Point>` | 7.289 | 21.308 | **44.6** | 260.0 | 145.80 MB | 21 (98) | — |
-| **4. JLRBTree** (100k × 15) | **JLRBTree.jless** | **18.625** | **19.538** | 278.7 | **280.0** | **0 B** | **0 (0)** | 4.58 MB |
-| | `java.util.TreeMap<Long, Long>` | 23.173 | 34.322 | **249.9** | 490.0 | 125.89 MB | 17 (94) | — |
-| **5. Combined Pipeline** (all 4 × 15) | **All .jless (Zero-GC)** | 12.546 | **14.052** | 187.7 | **200.0** | **0 B** | **0 (0)** | 3.05 MB |
-| | `All JDK Collections (GC)` | **11.996** | 18.211 | **150.1** | 210.0 | 228.71 MB | 19 (27) | — |
-| **6. Auto-Scoped Stateful JLRBTree** (50k Java→`.jless` × 10, no `open()`/`root`) | **Auto-Scoped JLRBTree** | 9.357 | **10.318** | 93.4 | 140.0 | **0 B** | **0 (0)** | 2.29 MB |
-| | `java.util.TreeMap<Long, Long>` | **8.850** | 13.959 | **71.2** | **100.0** | 41.96 MB | 7 (17) | — |
+| **1. JLArrayList\<Point\>** (100k × 20) | **JLArrayList.jless** | **2.670** | **3.936** | **52.4** | **70.0** | **0 B** | **0 (0)** | 3.05 MB |
+| | `java.util.ArrayList<Point>` | 4.963 | 11.713 | 56.5 | 160.0 | 154.13 MB | 19 (40) | — |
+| **2. JLLinkedList\<Point\>** (100k × 20) | **JLLinkedList.jless** | **3.465** | **3.710** | 69.0 | **110.0** | **0 B** | **0 (0)** | 2.29 MB |
+| | `java.util.LinkedList<Point>` | 9.092 | 19.651 | **53.7** | 340.0 | 106.81 MB | 16 (123) | — |
+| **3. JLHashMap\<Long, Point\>** (50k × 20) | **JLHashMap.jless** | **12.112** | **19.128** | 239.5 | **490.0** | **0 B** | **0 (0)** | 3.05 MB |
+| | `java.util.HashMap<L, Point>` | 17.810 | 40.562 | **143.5** | 590.0 | 145.80 MB | 25 (207) | — |
+| **4. JLRBTree** (100k × 15) | **JLRBTree.jless** | **56.575** | **57.186** | **839.4** | **840.0** | **0 B** | **0 (0)** | 4.58 MB |
+| | `java.util.TreeMap<Long, Long>` | 87.293 | 125.647 | 1,064.2 | 1,740.0 | 125.89 MB | 26 (231) | — |
+| **5. Combined Pipeline** (all 4 × 15) | **All .jless (Zero-GC)** | **35.737** | **38.563** | 533.2 | **530.0** | **0 B** | **0 (0)** | 3.05 MB |
+| | `All JDK Collections (GC)` | 39.662 | 56.353 | **492.7** | 730.0 | 228.71 MB | 35 (92) | — |
+| **6. Auto-Scoped Stateful JLRBTree** (50k Java→`.jless` × 10, no `open()`/`root`) | **Auto-Scoped JLRBTree** | **29.232** | **29.449** | **291.1** | **300.0** | **0 B** | **0 (0)** | 2.29 MB |
+| | `java.util.TreeMap<Long, Long>` | 40.016 | 54.078 | 318.1 | 510.0 | 41.96 MB | 17 (76) | — |
+| **7. CLBG `binary-trees`** (`N=16 × 8`, G1GC) | **`JLBinaryTrees.jless`** | **178.269** | 197.183 | 1,421.0 | **1,420.0** | **0 B** | **0 (0)** | 6.00 MB |
+| | `Java BinaryTrees (G1GC)` | 181.937 | **190.349** | **1,227.7** | 1,570.0 | 2,696.00 MB | 57 (187) | — |
+| **8. CLBG `binary-trees`** (`N=16 × 8`, ZGC) | **`JLBinaryTrees.jless`** | 182.930 | 208.605 | 1,458.5 | **1,460.0** | **0 B** | **0 (0)** | 6.00 MB |
+| | `Java BinaryTrees (ZGC)` | **167.746** | **172.122** | **1,306.6** | 2,030.0 | 3,594.67 MB | 359 (757) | — |
+| **9. CLBG `n-body`** (`N=5M × 5`) | **`JLNBody.jless`** | 971.128 | 971.368 | 4,842.9 | 4,850.0 | **0 B** | **0 (0)** | 0.00 MB |
+| | `Java NBody` | **733.958** | **739.497** | **3,660.0** | **3,690.0** | 0 B | 0 (0) | — |
 
 ### 6.1 CPU Analysis: Thread CPU (`ThrCPU`) vs. Total Process CPU (`ProcCPU`)
 
-* **Wall & P99 Speedup:** `.jless` beats standard JDK collections by **1.71× avg / 4.73× P99** (`ArrayList`), **1.76× avg / 5.51× P99** (`LinkedList`), **2.03× avg / 3.14× P99** (`HashMap`), **1.24× avg / 1.76× P99** (`RBTree`), and **1.35× P99** on auto-scoped Java→`.jless` calls (Suite 6)—all with **0 B JVM heap** and **0 GCs**.
-* **Total Process CPU (`ProcCPU`):** Across all cores, `.jless` saves **56% (`ArrayList`)**, **33% (`LinkedList`)**, **58% (`HashMap`, 2.36× less CPU)**, and **43% (`RBTree`, 1.75× less CPU)** total CPU compared to JDK, because G1GC burns `60–240 ms` of extra multi-core CPU in background collector threads.
-* **Single-Thread CPU (`ThrCPU`):** Emplace-at-tip, `MemorySegment` hoisting, compare-and-branch fusion, and `$pooled` bridges cut `.jless` `ThrCPU` by **24%–54%** across suites (bringing `RBTree` within 1.11× and `Auto-Scoped RBTree` within 1.31× of HotSpot's native object-pointer field loads). The remaining gap comes from per-index vector bounds checks and FFM `MemorySegment` access overhead compared to raw native pointers (addressable via a future native AOT backend).
+* **Wall & P99 Speedup:** `.jless` beats standard JDK collections on all 6 mixed suites (**1.11×–2.62× avg**, **1.46×–5.30× P99**) and beats G1GC Java on CLBG `binary-trees` wall time (**1.02×**)—all with **0 B JVM heap** and **0 GCs**.
+* **Total Process CPU (`ProcCPU`):** Across all cores, `.jless` saves **17%–68% total process CPU** across all 6 mixed suites (e.g., **2.07× less CPU** on `JLRBTree`, **3.09× less CPU** on `JLLinkedList`), **1.11× less CPU** on G1GC CLBG `binary-trees`, and **1.39× less CPU** on ZGC CLBG `binary-trees` (`1,460 ms` vs `2,030 ms`).
+* **Single-Thread CPU (`ThrCPU`):** Switching to `DirectByteBuffer`, deferred `vecClose` length flushes, hoisted `vecLen` registers, direct `ByteBuffer` loads, and `$fast` recursion enables **`JLArrayList` (`52.4` vs `56.5 ms`), `JLRBTree` (`839.4` vs `1,064.2 ms`), and `Auto-Scoped JLRBTree` (`291.1` vs `318.1 ms`) to beat JDK collections on single-thread `ThrCPU` as well**. On pure-math allocation-free `n-body`, `.jless` reaches **0.76×** of HotSpot's native `Body[]` loop (remaining gap from per-access `DirectByteBuffer` bounds checks vs. raw object field loads).
