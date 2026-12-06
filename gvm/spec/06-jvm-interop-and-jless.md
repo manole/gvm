@@ -128,15 +128,21 @@ Measured via `./samples/mixed-java-jless/build.sh -Xmx128m` on **OpenJDK 25.0.5.
 
 | Benchmark | Implementation | Avg ms | P99 ms | ThrCPU ms | ProcCPU ms | JVM Heap | GCs (ms) | Off-Heap Peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1. ArrayList\<Point\>** (100k × 20) | **ArrayList.jless** | **1.976** | **2.334** | 39.4 | **40.0** | **0 B** | **0 (0)** | 3.05 MB |
-| | `java.util.ArrayList<Point>` | 2.096 | 7.979 | 22.8 | 60.0 | 154.13 MB | 12 (20) | — |
-| **2. LinkedList\<Point\>** (100k × 20) | **LinkedList.jless** | 3.627 | **4.092** | 72.4 | **130.0** | **0 B** | **0 (0)** | 2.29 MB |
-| | `java.util.LinkedList<Point>` | 3.505 | 12.550 | 23.2 | 140.0 | 106.81 MB | 14 (46) | — |
-| **3. HashMap\<Long, Point\>** (50k × 20) | **HashMap.jless** | **5.270** | **5.831** | 105.1 | **110.0** | **0 B** | **0 (0)** | 3.05 MB |
-| | `java.util.HashMap<L, Point>` | 7.026 | 20.090 | 36.1 | 270.0 | 145.80 MB | 24 (102) | — |
-| **4. Red-Black Tree** (100k × 15) | **RBTree.jless** | **17.999** | **18.710** | 269.5 | **270.0** | **0 B** | **0 (0)** | 4.58 MB |
-| | `java.util.TreeMap<Long, Long>` | 20.450 | 29.251 | 221.0 | 450.0 | 125.89 MB | 18 (84) | — |
-| **5. Combined Pipeline** (all 4 × 15) | **All .jless (Zero-GC)** | 14.412 | **14.713** | 215.7 | **220.0** | **0 B** | **0 (0)** | 3.05 MB |
-| | `All JDK Collections (GC)` | 14.014 | 25.592 | 146.9 | 310.0 | 228.71 MB | 36 (60) | — |
-| **6. Auto-Scoped Stateful RBTree** (50k Java→`.jless` calls × 10, no `open()`/`close()`) | **Auto-Scoped RBTree** | **9.724** | **10.679** | 97.1 | **130.0** | **0 B** | **0 (0)** | 2.29 MB |
-| | `java.util.TreeMap<Long, Long>` | 11.481 | 20.101 | 83.6 | 160.0 | 41.96 MB | 10 (30) | — |
+| **1. ArrayList\<Point\>** (100k × 20) | **ArrayList.jless** | 2.958 | **3.282** | 59.0 | **60.0** | **0 B** | **0 (0)** | 3.05 MB |
+| | `java.util.ArrayList<Point>` | **2.563** | 6.810 | **26.4** | 80.0 | 154.13 MB | 7 (24) | — |
+| **2. LinkedList\<Point\>** (100k × 20) | **LinkedList.jless** | **4.231** | **4.715** | 84.5 | **140.0** | **0 B** | **0 (0)** | 2.29 MB |
+| | `java.util.LinkedList<Point>` | 4.697 | 14.970 | **31.4** | 190.0 | 106.81 MB | 15 (61) | — |
+| **3. HashMap\<Long, Point\>** (50k × 20) | **HashMap.jless** | **5.787** | **6.495** | 115.4 | **180.0** | **0 B** | **0 (0)** | 3.05 MB |
+| | `java.util.HashMap<L, Point>` | 10.558 | 19.397 | **75.8** | 370.0 | 145.80 MB | 33 (130) | — |
+| **4. Red-Black Tree** (100k × 15) | **RBTree.jless** | **19.860** | **20.845** | 296.9 | **290.0** | **0 B** | **0 (0)** | 4.58 MB |
+| | `java.util.TreeMap<Long, Long>` | 20.914 | 37.072 | **215.3** | 460.0 | 125.89 MB | 22 (95) | — |
+| **5. Combined Pipeline** (all 4 × 15) | **All .jless (Zero-GC)** | 15.941 | **17.102** | 238.4 | **250.0** | **0 B** | **0 (0)** | 3.05 MB |
+| | `All JDK Collections (GC)` | **12.292** | 21.445 | **132.0** | 260.0 | 228.71 MB | 42 (50) | — |
+| **6. Auto-Scoped Stateful RBTree** (50k Java→`.jless` × 10, no `open()`/`root`) | **Auto-Scoped RBTree** | 12.388 | 13.320 | 123.4 | 120.0 | **0 B** | **0 (0)** | 2.29 MB |
+| | `java.util.TreeMap<Long, Long>` | **7.287** | **11.042** | **66.9** | **80.0** | 41.96 MB | 2 (6) | — |
+
+### 6.1 CPU Analysis: Thread CPU (`ThrCPU`) vs. Total Process CPU (`ProcCPU`)
+
+* **Total Process CPU (`ProcCPU`) favors `.jless` on allocation-heavy workloads (Suites 1–5):** Across all CPU cores, `.jless` saves **25% (`ArrayList`)**, **26% (`LinkedList`)**, **51% (`HashMap`, 2.05× less CPU)**, and **37% (`RBTree`, 1.59× less CPU)** total CPU, because standard JDK hides `54–294 ms` of extra multi-core CPU inside background G1GC worker threads while `.jless` incurs `0` GC pauses and `0 B` heap allocation.
+* **Application Thread CPU (`ThrCPU`) is currently higher in `.jless` (~1.4×–2.7×):** Every indexed struct field access (`nodes.get(x).key`) unpacks `sid = ref >>> 56`, loads `rt.stacks[sid]`, performs a bounds check against `len`, and accesses `MemorySegment` via an `invokestatic` helper, whereas HotSpot C2 compiles Java object field loads (`x.key`) into a single direct memory load instruction.
+* **Fine-grained cross-boundary calls (Suite 6):** Calling `.jless` 100,000 individual times per iteration from regular Java adds per-call bridge overhead (`enterRuntime()`, `validateRef()`, `vecResume()`/`vecClose()`, and slot-0 header reads) that outweighs GC cost when total allocation is small (42 MB, 2 minor GCs). Batching work inside `.jless` (Suites 1–4) or hoisting `MemorySegment` base references inside loops eliminates that overhead.

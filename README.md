@@ -57,13 +57,15 @@ python3 -m unittest discover -s gvm/tests -v
 
 From `./samples/mixed-java-jless/build.sh -Xmx128m` (identical verified checksums):
 
-| Workload | `.jless` Avg / P99 | JDK Avg / P99 | `.jless` JVM Heap / GCs | JDK JVM Heap / GCs |
+| Workload | `.jless` Avg / P99 | JDK Avg / P99 | `.jless` ProcCPU / Heap / GCs | JDK ProcCPU / Heap / GCs |
 | :--- | ---: | ---: | ---: | ---: |
-| **ArrayList\<Point\>** (100k × 20) | 1.98 ms / **2.33 ms** | 2.10 ms / 7.98 ms | **0 B / 0** | 154.13 MB / 12 |
-| **LinkedList\<Point\>** (100k × 20) | 3.63 ms / **4.09 ms** | 3.51 ms / 12.55 ms | **0 B / 0** | 106.81 MB / 14 |
-| **HashMap\<Long, Point\>** (50k × 20) | **5.27 ms / 5.83 ms** | 7.03 ms / 20.09 ms | **0 B / 0** | 145.80 MB / 24 |
-| **RBTree** (100k × 15) | **18.00 ms / 18.71 ms** | 20.45 ms / 29.25 ms | **0 B / 0** | 125.89 MB / 18 |
-| **Auto-Scoped Stateful RBTree** (50k Java→`.jless` calls × 10, no `open()`/`close()`) | **9.72 ms / 10.68 ms** | 11.48 ms / 20.10 ms | **0 B / 0** | 41.96 MB / 10 |
+| **ArrayList\<Point\>** (100k × 20) | 2.96 ms / **3.28 ms** | **2.56 ms** / 6.81 ms | **60 ms / 0 B / 0** | 80 ms / 154.13 MB / 7 |
+| **LinkedList\<Point\>** (100k × 20) | **4.23 ms / 4.72 ms** | 4.70 ms / 14.97 ms | **140 ms / 0 B / 0** | 190 ms / 106.81 MB / 15 |
+| **HashMap\<Long, Point\>** (50k × 20) | **5.79 ms / 6.50 ms** | 10.56 ms / 19.40 ms | **180 ms / 0 B / 0** | 370 ms / 145.80 MB / 33 |
+| **RBTree** (100k × 15) | **19.86 ms / 20.85 ms** | 20.91 ms / 37.07 ms | **290 ms / 0 B / 0** | 460 ms / 125.89 MB / 22 |
+| **Auto-Scoped Stateful RBTree** (50k Java→`.jless` × 10, no `open()`/`root`) | 12.39 ms / 13.32 ms | **7.29 ms / 11.04 ms** | 120 ms / **0 B / 0** | **80 ms** / 41.96 MB / 2 |
+
+> **CPU trade-off:** On allocation-heavy workloads (Suites 1–5), `.jless` uses **4%–51% less total JVM process CPU** (`ProcCPU`) because JDK spends 54–294 ms on background G1GC worker threads, while `.jless` currently uses ~1.4×–2.7× more single-thread CPU (`ThrCPU`) due to per-access `MemorySegment` bounds/stack-table lookups and cross-boundary bridge calls (see [`spec/06-jvm-interop-and-jless.md`](gvm/spec/06-jvm-interop-and-jless.md)).
 
 ---
 
