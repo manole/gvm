@@ -6,12 +6,12 @@ import java.util.ArrayList;
 // MapSlot<Long, Point> compiles to a flat 32-byte inline struct: [state:8][key:8][Point.x:8][Point.y:8]
 // with zero heap pointers, zero boxing, and O(1) RESET teardown.
 //
-// Self-managing stateful API (`HashMap.create()`):
+// Self-managing stateful API (`JLHashMap.create()`):
 // - No upfront capacity guessing! Starts at 16 slots and auto-rehashes 2x at 70% load factor.
 // - Backward-shift deletion (Knuth Algorithm R) reclaims deleted slots immediately with ZERO tombstones!
 // - Header slot 0 stores: state = baseIdx, key = cap, value.x = count, value.y = rehashCount.
 
-public class HashMap {
+public class JLHashMap {
     static class Point {
         long x;
         long y;
@@ -172,9 +172,10 @@ public class HashMap {
     }
 
     public static void put(GvmArena arena, ArrayList<MapSlot<Long, Point>> table, long key, long x, long y) {
-        long base = table.get(0).state;
-        long cap = table.get(0).key;
-        long count = table.get(0).value.x;
+        MapSlot<Long, Point> hdr = table.get(0);
+        long base = hdr.state;
+        long cap = hdr.key;
+        long count = hdr.value.x;
 
         // Auto-rehash 2x when load factor would exceed 70%
         if ((count + 1) * 10 >= cap * 7) {
@@ -184,29 +185,26 @@ public class HashMap {
                 table.add(new MapSlot<>(0, 0, new Point(0, 0)));
             }
             for (long i = 0; i < cap; i++) {
-                long oldPos = base + i;
-                if (table.get(oldPos).state == 1) {
-                    putInRange(table, newBase, newCap,
-                            table.get(oldPos).key,
-                            table.get(oldPos).value.x,
-                            table.get(oldPos).value.y);
+                MapSlot<Long, Point> oldSlot = table.get(base + i);
+                if (oldSlot.state == 1) {
+                    putInRange(table, newBase, newCap, oldSlot.key, oldSlot.value.x, oldSlot.value.y);
                 }
             }
-            table.get(0).state = newBase;
-            table.get(0).key = newCap;
-            table.get(0).value.y = table.get(0).value.y + 1;
+            hdr.state = newBase;
+            hdr.key = newCap;
+            hdr.value.y = hdr.value.y + 1;
             base = newBase;
             cap = newCap;
         }
 
         long added = putInRange(table, base, cap, key, x, y);
-        table.get(0).value.x = count + added;
+        hdr.value.x = count + added;
     }
 
     public static long getSum(GvmArena arena, ArrayList<MapSlot<Long, Point>> table, long key) {
-        long base = table.get(0).state;
-        long cap = table.get(0).key;
-        long slot = findInRange(table, base, cap, key);
+        MapSlot<Long, Point> hdr = table.get(0);
+        long base = hdr.state;
+        long slot = findInRange(table, base, hdr.key, key);
         if (slot < 0) {
             return -1;
         }

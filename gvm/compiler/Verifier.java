@@ -472,6 +472,15 @@ public final class Verifier {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_PUSH_STRUCT element mismatch");
                 }
             }
+            case VEC_EMPLACE_STRUCT -> {
+                int r = (int) ins.arg0;
+                int sidx = ins.arg1;
+                checkRegion(fn, r, pc);
+                if (!new OpenVec(TypeKind.STRUCT, sidx).equals(vecs[r])) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_EMPLACE_STRUCT without matching open vec");
+                }
+                stack.add(new AbstractVal(ValueType.refStruct(r, sidx), marks[r]));
+            }
             case VEC_CLOSE -> {
                 int r = (int) ins.arg0;
                 checkRegion(fn, r, pc);

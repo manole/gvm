@@ -34,8 +34,10 @@ Zero-GC Java Source (.jless / .java)
 [5. Region Inference, Multi-Stack Coloring & Codegen]
    |  - Allocates returned variables on r_out (and auto-copies inline structs to r_out on return)
    |  - Allocates `new ArrayList<>(arena)` on r_arena; resumes/closes tip on arena `.add()`
+   |  - Emplaces `list.add(new T(...))` directly at stack tip via `VEC_EMPLACE_STRUCT` + recursive
+   |    trivial constructor field inlining (zero temp struct, zero copy, zero per-iteration MARK/RESET)
    |  - Colors concurrently growing ArrayLists onto distinct scratch stacks (up to 32 per thread)
-   |  - Wraps lexical scopes and loop iterations in MARK / RESET
+   |  - Wraps lexical scopes and loop iterations in lazy MARK / RESET
    |  - Rejects inner-scope escapes & non-owning .add() with CompileException
    v
 [6. Load-Time Bytecode Verification (Verifier.verifyModule)]
@@ -83,14 +85,14 @@ public static long insert(GvmArena arena, ArrayList<RBNode> nodes, long root, lo
     return linkAndFix(nodes, root, idx);
 }
 ```
-In addition to the explicit `public static ... (GvmArena, ...)` methods, `JvmClassEmitter` automatically marks the class with `implements gvm.runtime.GvmManaged`, emits `SourceFile` (`*.jless`) debug attributes, and generates **arena-free factories** (`RBTree.create()`, `HashMap.create()`) and **instance methods** (`tree.insert(k, v)`, `tree.lookup(k)`, `tree.remove(k)`, `tree.size()`, `tree.offHeapBytes()`, `tree.toString()`). After `javac` compiles regular `.java` callers, [`GvmScopeOptimizer.java`](../compiler/GvmScopeOptimizer.java) performs live-range escape analysis and **inter-procedural borrow-safe helper rewriting** (`helper$gvm`), enforces `@ZeroGc` contracts (failing the build on unexpected escapes), scalar-replaces non-escaping locals onto per-thread pooled zero-GC arenas (`0 B` heap, 16 MiB retention cap, deterministic `finally` release), and leaves escaping instances on GC-managed `Arena.ofAuto()` off-heap slabs. The explicit bridge continues to validate `arena.enterRuntime()` (throwing `IllegalStateException` if closed) and `arena.validateRef(handle)` (throwing `IllegalArgumentException` on cross-arena mismatch).
+In addition to the explicit `public static ... (GvmArena, ...)` methods, `JvmClassEmitter` automatically marks the class with `implements gvm.runtime.GvmManaged`, emits `SourceFile` (`*.jless`) debug attributes, and generates **arena-free factories** (`JLRBTree.create()`, `JLHashMap.create()`) and **instance methods** (`tree.insert(k, v)`, `tree.lookup(k)`, `tree.remove(k)`, `tree.size()`, `tree.offHeapBytes()`, `tree.toString()`). After `javac` compiles regular `.java` callers, [`GvmScopeOptimizer.java`](../compiler/GvmScopeOptimizer.java) performs live-range escape analysis and **inter-procedural borrow-safe helper rewriting** (`helper$gvm`), enforces `@ZeroGc` contracts (failing the build on unexpected escapes), scalar-replaces non-escaping locals onto per-thread pooled zero-GC arenas (`0 B` heap, 16 MiB retention cap, deterministic `finally` release), and leaves escaping instances on GC-managed `Arena.ofAuto()` off-heap slabs. The explicit bridge continues to validate `arena.enterRuntime()` (throwing `IllegalStateException` if closed) and `arena.validateRef(handle)` (throwing `IllegalArgumentException` on cross-arena mismatch).
 
 ### 2.3 Caller-Owned Return Regions (`r_out`) & Auto-Copy Struct Returns
 * Returning a newly allocated `ArrayList` or value object allocates directly onto caller's `<r_out>` with zero copies.
 * Returning a value-class field or arena element (e.g. `Box<Point>.get()` returning `this.value` or `headValue(arena, head)`) automatically copies the struct's inline bytes onto caller's `<r_out>` (`ALLOC_STRUCT r_out` + `COPY_STRUCT`) before any local `RESET`, guaranteeing the returned struct never dangles.
 
 ### 2.4 Dynamic Multi-Stack Coloring (Up to 32 Concurrent Lists)
-Each function scans its list declarations and requests as many scratch stacks as needed (up to 32 per thread, lazily allocated by `GvmRuntime`). For example, `ArrayList.partitionTwelveBuckets` in `samples/mixed-java-jless/` grows **12 `ArrayList<Long>`s concurrently** inside one loop.
+Each function scans its list declarations and requests as many scratch stacks as needed (up to 32 per thread, lazily allocated by `GvmRuntime`). For example, `JLArrayList.partitionTwelveBuckets` in `samples/mixed-java-jless/` grows **12 `ArrayList<Long>`s concurrently** inside one loop.
 
 ### 2.5 Constant-Memory Loops & Live Open Arenas
 * Loop bodies (`for`, enhanced `for-each`, `while`) open a fresh lexical scope with automatic `MARK`/`RESET`, keeping temporary struct allocations $O(1)$ across arbitrary iterations.

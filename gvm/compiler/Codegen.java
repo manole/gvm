@@ -1157,6 +1157,118 @@ public final class Codegen {
             throw new CompileException("Line " + expr.line() + ": unsupported expression");
         }
 
+        private int[] findTrivialCtorFieldMap(String cname, int argCount) {
+            ClassDecl cd = classDecls.get(cname);
+            Integer sidxObj = structMap.get(cname);
+            if (cd == null || sidxObj == null) return null;
+            StructDef sd = structs.get(sidxObj);
+            if (argCount != sd.fields.size()) return null;
+
+            String ctorKey = cname + "#" + argCount;
+            if (!constructors.containsKey(ctorKey)) {
+                // Record or default positional field init
+                int[] identity = new int[sd.fields.size()];
+                for (int i = 0; i < identity.length; i++) identity[i] = i;
+                return identity;
+            }
+            ConstructorDecl match = null;
+            for (ConstructorDecl ctor : cd.constructors()) {
+                if (ctor.params().size() == argCount) {
+                    match = ctor;
+                    break;
+                }
+            }
+            if (match == null || match.body().size() != sd.fields.size()) return null;
+
+            Map<String, Integer> paramIdx = new HashMap<>();
+            for (int i = 0; i < match.params().size(); i++) {
+                paramIdx.put(match.params().get(i).name(), i);
+            }
+            int[] fieldToArg = new int[sd.fields.size()];
+            Arrays.fill(fieldToArg, -1);
+            for (Stmt s : match.body()) {
+                if (!(s instanceof AssignStmt as) || !as.op().equals("=")) return null;
+                if (!(as.value() instanceof IdentExpr rhs)) return null;
+                Integer pIdx = paramIdx.get(rhs.name());
+                if (pIdx == null) return null;
+                String fname = null;
+                if (as.target() instanceof FieldExpr fe && fe.target() instanceof ThisExpr) {
+                    fname = fe.field();
+                } else if (as.target() instanceof IdentExpr lhs && !paramIdx.containsKey(lhs.name())) {
+                    fname = lhs.name();
+                }
+                if (fname == null) return null;
+                int fidx = -1;
+                for (int fi = 0; fi < sd.fields.size(); fi++) {
+                    if (sd.fields.get(fi).name.equals(fname)) { fidx = fi; break; }
+                }
+                if (fidx < 0 || fieldToArg[fidx] != -1) return null;
+                fieldToArg[fidx] = pIdx;
+            }
+            for (int v : fieldToArg) if (v < 0) return null;
+            return fieldToArg;
+        }
+
+        private boolean exprMentionsVar(Expr e, String name) {
+            if (e instanceof IdentExpr id) return id.name().equals(name);
+            if (e instanceof UnaryExpr ue) return exprMentionsVar(ue.operand(), name);
+            if (e instanceof CastExpr ce) return exprMentionsVar(ce.operand(), name);
+            if (e instanceof BinaryExpr be) return exprMentionsVar(be.left(), name) || exprMentionsVar(be.right(), name);
+            if (e instanceof FieldExpr fe) return exprMentionsVar(fe.target(), name);
+            if (e instanceof CallExpr ce) {
+                for (Expr a : ce.args()) if (exprMentionsVar(a, name)) return true;
+                return false;
+            }
+            if (e instanceof MethodCallExpr mc) {
+                if (exprMentionsVar(mc.target(), name)) return true;
+                for (Expr a : mc.args()) if (exprMentionsVar(a, name)) return true;
+                return false;
+            }
+            if (e instanceof NewExpr ne) {
+                for (Expr a : ne.args()) if (exprMentionsVar(a, name)) return true;
+                return false;
+            }
+            return false;
+        }
+
+        /**
+         * Initializes all fields of the struct ref currently on top of the stack IN PLACE.
+         * Leaves the struct ref on top of the stack. Recursively inlines nested trivial NewExprs.
+         */
+        private void emitInlineStructInit(StructDef sd, int[] fieldToArg, List<Expr> args, int dstRegion, Set<Integer> av) {
+            Set<Integer> childAvoid = new HashSet<>(av);
+            childAvoid.add(dstRegion);
+            for (int fidx = 0; fidx < sd.fields.size(); fidx++) {
+                FieldDef fdef = sd.fields.get(fidx);
+                Expr argExpr = args.get(fieldToArg[fidx]);
+                emit(Op.DUP);
+                if (fdef.vtype.kind() == TypeKind.STRUCT) {
+                    emit(Op.GET_SUBSTRUCT_REF, fidx, fdef.offset);
+                    StructDef subSd = structs.get(fdef.vtype.structIdx());
+                    if (argExpr instanceof NewExpr subNe
+                            && structMap.containsKey(subNe.typ().name())
+                            && structMap.get(subNe.typ().name()) == fdef.vtype.structIdx()) {
+                        int[] subMap = findTrivialCtorFieldMap(subNe.typ().name(), subNe.args().size());
+                        if (subMap != null) {
+                            emitInlineStructInit(subSd, subMap, subNe.args(), dstRegion, childAvoid);
+                            emit(Op.POP);
+                            continue;
+                        }
+                    }
+                    pushScope();
+                    compileExpr(argExpr, -1, childAvoid);
+                    emit(Op.COPY_STRUCT, fdef.vtype.structIdx());
+                    popScope();
+                } else {
+                    ValueType vt = compileExpr(argExpr, -1, childAvoid);
+                    if (fdef.vtype.kind() == TypeKind.UNION) {
+                        packToUnionIfNeeded(vt, fdef.vtype, argExpr.line(), -1, childAvoid);
+                    }
+                    emit(Op.SET_FIELD, fidx, fdef.offset);
+                }
+            }
+        }
+
         private ValueType compileNew(NewExpr expr, int targetR, Set<Integer> avoid) {
             Set<Integer> av = avoid == null ? Set.of() : avoid;
             if (expr.typ().isMap()) {
@@ -1178,6 +1290,12 @@ public final class Codegen {
 
             emit(Op.ALLOC_STRUCT, r, sidx);
             ValueType objVt = ValueType.refStruct(r, sidx);
+
+            int[] trivialMap = findTrivialCtorFieldMap(cname, expr.args().size());
+            if (trivialMap != null) {
+                emitInlineStructInit(sd, trivialMap, expr.args(), r, av);
+                return objVt;
+            }
 
             String ctorKey = cname + "#" + expr.args().size();
             if (constructors.containsKey(ctorKey)) {
@@ -1203,28 +1321,6 @@ public final class Codegen {
                 return objVt;
             }
             if (expr.args().isEmpty()) return objVt;
-            if (expr.args().size() == sd.fields.size()) {
-                Set<Integer> childAvoid = new HashSet<>(av);
-                childAvoid.add(r);
-                for (int fidx = 0; fidx < sd.fields.size(); fidx++) {
-                    FieldDef fdef = sd.fields.get(fidx);
-                    emit(Op.DUP);
-                    if (fdef.vtype.kind() == TypeKind.STRUCT) {
-                        emit(Op.GET_SUBSTRUCT_REF, fidx, fdef.offset);
-                        int tmpR = pickFreeScratchRegion(expr.line(), childAvoid);
-                        emit(Op.MARK, tmpR);
-                        regionMarkDepth[tmpR]++;
-                        compileExpr(expr.args().get(fidx), tmpR, childAvoid);
-                        emit(Op.COPY_STRUCT, fdef.vtype.structIdx());
-                        emit(Op.RESET, tmpR);
-                        regionMarkDepth[tmpR]--;
-                    } else {
-                        compileExpr(expr.args().get(fidx), -1, childAvoid);
-                        emit(Op.SET_FIELD, fidx, fdef.offset);
-                    }
-                }
-                return objVt;
-            }
             throw new CompileException("Line " + expr.line() + ": no matching constructor for " + cname);
         }
 
@@ -1356,16 +1452,51 @@ public final class Codegen {
                     } else {
                         Set<Integer> av = new HashSet<>(avoid == null ? Set.of() : avoid);
                         av.add(var.region);
-                        int tmpR = pickFreeScratchRegion(expr.line(), av);
-                        emit(Op.MARK, tmpR);
-                        regionMarkDepth[tmpR]++;
-                        ValueType vt = compileExpr(arg, tmpR, av);
-                        if (!vt.isRefStruct() || vt.structIdx() != var.vecStructIdx) {
-                            throw new CompileException("Line " + expr.line() + ": add element type mismatch");
+                        // Optimization #1: Emplace-at-tip directly onto var.region (zero temp alloc, zero copy, zero MARK/RESET!)
+                        if (arg instanceof NewExpr ne
+                                && structMap.containsKey(ne.typ().name())
+                                && structMap.get(ne.typ().name()) == var.vecStructIdx
+                                && !exprMentionsVar(arg, var.name)) {
+                            StructDef sd = structs.get(var.vecStructIdx);
+                            int[] trivialMap = findTrivialCtorFieldMap(ne.typ().name(), ne.args().size());
+                            if (trivialMap != null) {
+                                emit(Op.VEC_EMPLACE_STRUCT, var.region, var.vecStructIdx);
+                                emitInlineStructInit(sd, trivialMap, ne.args(), var.region, av);
+                                emit(Op.POP);
+                            } else {
+                                // Non-trivial constructor: still emplace directly at tip & run ctor on emplaced ref
+                                emit(Op.VEC_EMPLACE_STRUCT, var.region, var.vecStructIdx);
+                                ValueType objVt = ValueType.refStruct(var.region, var.vecStructIdx);
+                                String ctorKey = ne.typ().name() + "#" + ne.args().size();
+                                if (constructors.containsKey(ctorKey)) {
+                                    FuncSig ctorSig = funcSigs.get(constructors.get(ctorKey));
+                                    int objLoc = allocLocal(objVt);
+                                    emit(Op.STORE_LOCAL, objLoc);
+                                    pushScope();
+                                    emit(Op.LOAD_LOCAL, objLoc);
+                                    List<ValueType> argTypes = new ArrayList<>();
+                                    argTypes.add(objVt);
+                                    for (int i = 0; i < ne.args().size(); i++) {
+                                        ValueType at = compileExpr(ne.args().get(i), -1, av);
+                                        at = packToUnionIfNeeded(at, ctorSig.paramTypes().get(i + 1), ne.line(), -1, av);
+                                        argTypes.add(at);
+                                    }
+                                    emitInvoke(ctorSig, argTypes, ne.line(), -1, av);
+                                    popScope();
+                                } else {
+                                    emit(Op.POP);
+                                }
+                            }
+                        } else {
+                            // Lazy scope: only emits MARK/RESET if `arg` actually allocates a temporary!
+                            pushScope();
+                            ValueType vt = compileExpr(arg, -1, av);
+                            if (!vt.isRefStruct() || vt.structIdx() != var.vecStructIdx) {
+                                throw new CompileException("Line " + expr.line() + ": add element type mismatch");
+                            }
+                            emit(Op.VEC_PUSH_STRUCT, var.region, var.vecStructIdx);
+                            popScope();
                         }
-                        emit(Op.VEC_PUSH_STRUCT, var.region, var.vecStructIdx);
-                        emit(Op.RESET, tmpR);
-                        regionMarkDepth[tmpR]--;
                     }
                     if (resumedArena) {
                         emit(Op.VEC_CLOSE, var.region);

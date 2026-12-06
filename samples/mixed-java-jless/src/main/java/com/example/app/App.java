@@ -1,27 +1,30 @@
 package com.example.app;
 
-import com.example.zerogc.ArrayList;
 import com.example.zerogc.FastStats;
-import com.example.zerogc.HashMap;
-import com.example.zerogc.LinkedList;
-import com.example.zerogc.RBTree;
+import com.example.zerogc.JLArrayList;
+import com.example.zerogc.JLHashMap;
+import com.example.zerogc.JLLinkedList;
+import com.example.zerogc.JLRBTree;
 import gvm.runtime.GvmArena;
 import gvm.runtime.GvmRuntime;
 import gvm.runtime.ZeroGc;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.TreeMap;
 
 /**
  * Mixed Java + .jless application & CPU/Memory benchmark suite on OpenJDK 25 HotSpot.
  *
  * Compares user-defined zero-GC generic collections (.jless) against standard JDK GC collections:
- *   1. ArrayList.jless   vs. java.util.ArrayList<Point>
- *   2. LinkedList.jless  vs. java.util.LinkedList<Point>
- *   3. HashMap.jless     vs. java.util.HashMap<Long, Point>
- *   4. RBTree.jless      vs. java.util.TreeMap<Long, Long>
+ *   1. JLArrayList.jless  vs. java.util.ArrayList<Point>
+ *   2. JLLinkedList.jless vs. java.util.LinkedList<Point>
+ *   3. JLHashMap.jless    vs. java.util.HashMap<Long, Point>
+ *   4. JLRBTree.jless     vs. java.util.TreeMap<Long, Long>
  *   5. Combined Multi-Structure Pipeline (sustained CPU + GC pressure)
  */
 public class App {
@@ -250,15 +253,15 @@ public class App {
                 heapStr, m.gcCount, m.gcPauseMs, offStr);
     }
 
-    // Helper returning an escaping .jless RBTree (auto-managed off-heap via Arena.ofAuto())
-    private static RBTree buildEscapingTree(long n) {
-        RBTree tree = RBTree.create(); // escapes via return -> kept Arena.ofAuto()
+    // Helper returning an escaping .jless JLRBTree (auto-managed off-heap via Arena.ofAuto())
+    private static JLRBTree buildEscapingTree(long n) {
+        JLRBTree tree = JLRBTree.create(); // escapes via return -> kept Arena.ofAuto()
         populateTree(tree, n);
         return tree;
     }
 
     // Borrow-safe helper (inter-procedurally rewritten to `populateTree$gvm` for zero-GC callers!)
-    private static void populateTree(RBTree tree, long n) {
+    private static void populateTree(JLRBTree tree, long n) {
         for (long i = 0; i < n; i++) {
             long k = (i * 2654435761L) % 1000000007L;
             tree.insert(k, k * 3L + 7L);
@@ -268,22 +271,22 @@ public class App {
     // @ZeroGc enforces at build time that NO collection here escapes (0 B JVM heap guaranteed!)
     @ZeroGc
     private static long runAutoScopedLocalDemo(long n) {
-        RBTree tree = RBTree.create();  // NO open(), NO close(), NO long root!
-        HashMap map = HashMap.create(); // NO upfront capacity — auto-rehashes 2x!
-        populateTree(tree, n);          // Inter-procedural borrow-safe helper -> 0 B heap!
+        JLRBTree tree = JLRBTree.create();  // NO open(), NO close(), NO long root!
+        JLHashMap map = JLHashMap.create(); // NO upfront capacity — auto-rehashes 2x!
+        populateTree(tree, n);              // Inter-procedural borrow-safe helper -> 0 B heap!
 
         // Exercise RB-Tree delete + free-list slot recycling
         long delKey = (10L * 2654435761L) % 1000000007L;
         if (!tree.remove(delKey) || tree.lookup(delKey) != -1 || tree.size() != n - 1 || !tree.verify()) {
-            throw new AssertionError("RBTree remove/verify failed!");
+            throw new AssertionError("JLRBTree remove/verify failed!");
         }
         long bytesAfterRemove = tree.offHeapBytes();
         tree.insert(delKey, delKey * 3L + 7L); // reuses freed slot from free-list!
         if (tree.offHeapBytes() != bytesAfterRemove || tree.size() != n || !tree.verify()) {
-            throw new AssertionError("RBTree free-list slot reuse failed!");
+            throw new AssertionError("JLRBTree free-list slot reuse failed!");
         }
 
-        // Exercise auto-rehashing HashMap + zero-tombstone backward-shift deletion
+        // Exercise auto-rehashing JLHashMap + zero-tombstone backward-shift deletion
         for (long i = 0; i < 200; i++) {
             map.put(i, i * 2L, i * 3L);
         }
@@ -291,7 +294,7 @@ public class App {
         long sum42 = map.getSum(42L);
         for (long i = 0; i < 200; i++) {
             if (!map.remove(i)) {
-                throw new AssertionError("HashMap backward-shift remove failed at " + i);
+                throw new AssertionError("JLHashMap backward-shift remove failed at " + i);
             }
         }
         long probeKey = (500L * 2654435761L) % 1000000007L;
@@ -312,17 +315,17 @@ public class App {
         System.out.println("filterPositive              : " + Arrays.toString(FastStats.filterPositive(raw)));
         System.out.println("countDistinct               : " + FastStats.countDistinct(raw));
         System.out.println("scoreBatch(100)             : " + FastStats.scoreBatch(100, 3, 10));
-        System.out.println("ArrayList<Long> test        : " + ArrayList.testGenericPrimitives());
-        System.out.println("12-stack dynamic pool test  : " + ArrayList.partitionTwelveBuckets(12_000));
-        System.out.println("LinkedList<Long> test       : " + LinkedList.testGenericLongList(10));
-        System.out.println("HashMap<L,L> test           : " + HashMap.testGenericLongMap());
-        System.out.println("RBTree.verifyTree(2,000)    : " + RBTree.verifyTree(2_000));
+        System.out.println("JLArrayList<Long> test      : " + JLArrayList.testGenericPrimitives());
+        System.out.println("12-stack dynamic pool test  : " + JLArrayList.partitionTwelveBuckets(12_000));
+        System.out.println("JLLinkedList<Long> test     : " + JLLinkedList.testGenericLongList(10));
+        System.out.println("JLHashMap<L,L> test         : " + JLHashMap.testGenericLongMap());
+        System.out.println("JLRBTree.verifyTree(2,000)  : " + JLRBTree.verifyTree(2_000));
 
-        if (ArrayList.testGenericPrimitives() != 3010
-                || ArrayList.partitionTwelveBuckets(12_000) != 12_000
-                || LinkedList.testGenericLongList(10) != 10090
-                || HashMap.testGenericLongMap() != 2501
-                || !RBTree.verifyTree(2_000)) {
+        if (JLArrayList.testGenericPrimitives() != 3010
+                || JLArrayList.partitionTwelveBuckets(12_000) != 12_000
+                || JLLinkedList.testGenericLongList(10) != 10090
+                || JLHashMap.testGenericLongMap() != 2501
+                || !JLRBTree.verifyTree(2_000)) {
             throw new AssertionError("Generic sanity check failed!");
         }
 
@@ -335,13 +338,13 @@ public class App {
         System.out.println("Auto-scoped @ZeroGc demo    : OK (inter-procedural helper, free-list, auto-rehash)");
 
         // 1c. Escaping Arena.ofAuto() collections (returned across methods + 300 live instances > 220 slots!)
-        RBTree escapedObj = buildEscapingTree(1_000); // auto-grows from 16 KiB off-heap!
+        JLRBTree escapedObj = buildEscapingTree(1_000); // auto-grows from 16 KiB off-heap!
         boolean escValid = escapedObj.verify();
         long escFound = escapedObj.lookup((500L * 2654435761L) % 1000000007L);
 
-        java.util.ArrayList<HashMap> manyMaps = new java.util.ArrayList<>();
+        ArrayList<JLHashMap> manyMaps = new ArrayList<>();
         for (int i = 0; i < 300; i++) {
-            HashMap m = HashMap.create();
+            JLHashMap m = JLHashMap.create();
             m.put(i, i * 10L, i * 20L);
             manyMaps.add(m);
         }
@@ -351,7 +354,7 @@ public class App {
         }
         long expectedManySum = 30L * (299L * 300L / 2L);
         System.out.println("Escaping Arena.ofAuto() tree: " + escapedObj + ", valid=" + escValid + ", lookup=" + escFound);
-        System.out.println("300 live auto HashMaps      : sum=" + manySum + " (unlimited off-heap instances)");
+        System.out.println("300 live auto JLHashMaps    : sum=" + manySum + " (unlimited off-heap instances)");
         if (!escValid || escFound != expectedProbe || manySum != expectedManySum) {
             throw new AssertionError("Escaping Arena.ofAuto() check failed!");
         }
@@ -360,32 +363,32 @@ public class App {
         long escapedTree;
         try (GvmArena treeArena = GvmArena.open();
              GvmArena mapArena = GvmArena.open()) {
-            escapedTree = RBTree.create(treeArena);
+            escapedTree = JLRBTree.create(treeArena);
             for (long i = 0; i < 1_000; i++) {
                 long k = (i * 2654435761L) % 1000000007L;
-                RBTree.insert(treeArena, escapedTree, k, k * 3L + 7L);
+                JLRBTree.insert(treeArena, escapedTree, k, k * 3L + 7L);
             }
-            boolean arenaTreeOk = RBTree.verify(treeArena, escapedTree);
+            boolean arenaTreeOk = JLRBTree.verify(treeArena, escapedTree);
             long probeKey = (500L * 2654435761L) % 1000000007L;
-            long foundVal = RBTree.lookup(treeArena, escapedTree, probeKey);
+            long foundVal = JLRBTree.lookup(treeArena, escapedTree, probeKey);
 
-            long mapHandle = HashMap.create(mapArena);
-            HashMap.put(mapArena, mapHandle, 42L, 100L, 250L);
-            long sum42 = HashMap.getSum(mapArena, mapHandle, 42L);
-            HashMap.remove(mapArena, mapHandle, 42L);
-            long mapSzAfter = HashMap.size(mapArena, mapHandle);
+            long mapHandle = JLHashMap.create(mapArena);
+            JLHashMap.put(mapArena, mapHandle, 42L, 100L, 250L);
+            long sum42 = JLHashMap.getSum(mapArena, mapHandle, 42L);
+            JLHashMap.remove(mapArena, mapHandle, 42L);
+            long mapSzAfter = JLHashMap.size(mapArena, mapHandle);
 
             // Cross-arena handle mismatch must throw IllegalArgumentException
             boolean rejectedCrossArena = false;
             try {
-                RBTree.lookup(mapArena, escapedTree, probeKey);
+                JLRBTree.lookup(mapArena, escapedTree, probeKey);
             } catch (IllegalArgumentException ex) {
                 rejectedCrossArena = true;
             }
 
-            System.out.println("GvmArena stateful RBTree    : valid=" + arenaTreeOk + ", lookup=" + foundVal
+            System.out.println("GvmArena stateful JLRBTree  : valid=" + arenaTreeOk + ", lookup=" + foundVal
                     + ", arenaUsed=" + treeArena.usedBytes() + "B");
-            System.out.println("GvmArena stateful HashMap   : sum(42)=" + sum42 + ", sizeAfterRemove=" + mapSzAfter);
+            System.out.println("GvmArena stateful JLHashMap : sum(42)=" + sum42 + ", sizeAfterRemove=" + mapSzAfter);
             System.out.println("GvmArena cross-arena guard  : " + rejectedCrossArena);
             if (!arenaTreeOk || foundVal != probeKey * 3L + 7L || sum42 != 350 || mapSzAfter != 0 || !rejectedCrossArena) {
                 throw new AssertionError("GvmArena stateful check failed!");
@@ -393,11 +396,11 @@ public class App {
         }
         // Use-after-close must throw IllegalStateException
         GvmArena closedArena = GvmArena.open(4096);
-        long hClosed = RBTree.create(closedArena);
+        long hClosed = JLRBTree.create(closedArena);
         closedArena.close();
         boolean rejectedUseAfterClose = false;
         try {
-            RBTree.lookup(closedArena, hClosed, 1);
+            JLRBTree.lookup(closedArena, hClosed, 1);
         } catch (IllegalStateException ex) {
             rejectedUseAfterClose = true;
         }
@@ -409,29 +412,29 @@ public class App {
         // 2. Complex CPU & Memory Benchmarks across all 4 structures + Combined Pipeline
         long arrN = 100_000;
         printSuite(
-                "1. ArrayList<Point> (N=100,000 | build + generic reverse + transform | 20 iters)",
-                measure("ArrayList.jless", 15, 20, true, () -> ArrayList.benchmarkPointArray(arrN)),
+                "1. JLArrayList<Point> (N=100,000 | build + generic reverse + transform | 20 iters)",
+                measure("JLArrayList.jless", 15, 20, true, () -> JLArrayList.benchmarkPointArray(arrN)),
                 measure("java.util.ArrayList<Point>", 15, 20, false, () -> javaArrayListBench(arrN))
         );
 
         long llN = 100_000;
         printSuite(
-                "2. LinkedList<Point> (N=100,000 | prepend + traverse + mutate | 20 iters)",
-                measure("LinkedList.jless", 15, 20, true, () -> LinkedList.benchmarkPointLinkedList(llN)),
+                "2. JLLinkedList<Point> (N=100,000 | prepend + traverse + mutate | 20 iters)",
+                measure("JLLinkedList.jless", 15, 20, true, () -> JLLinkedList.benchmarkPointLinkedList(llN)),
                 measure("java.util.LinkedList<Point>", 15, 20, false, () -> javaLinkedListBench(llN))
         );
 
         long hmN = 50_000;
         printSuite(
-                "3. HashMap<Long, Point> (N=50,000 | insert + update + delete + 50k gets | 20 iters)",
-                measure("HashMap.jless", 12, 20, true, () -> HashMap.benchmarkPointHashMap(hmN, hmN)),
+                "3. JLHashMap<Long, Point> (N=50,000 | insert + update + delete + 50k gets | 20 iters)",
+                measure("JLHashMap.jless", 12, 20, true, () -> JLHashMap.benchmarkPointHashMap(hmN, hmN)),
                 measure("java.util.HashMap<L,Point>", 12, 20, false, () -> javaHashMapBench(hmN, hmN))
         );
 
         long rbN = 100_000;
         printSuite(
-                "4. Red-Black Tree (N=100,000 | insert + rotations + 100k lookups | 15 iters)",
-                measure("RBTree.jless (Zero-GC)", 8, 15, true, () -> RBTree.buildAndQueryChecksum(rbN, rbN)),
+                "4. JLRBTree (N=100,000 | insert + rotations + 100k lookups | 15 iters)",
+                measure("JLRBTree.jless (Zero-GC)", 8, 15, true, () -> JLRBTree.buildAndQueryChecksum(rbN, rbN)),
                 measure("java.util.TreeMap<L,L>", 8, 15, false, () -> javaTreeMapBench(rbN, rbN))
         );
 
@@ -441,12 +444,12 @@ public class App {
         long pipeHm = 30_000;
         long pipeRb = 50_000;
         printSuite(
-                "5. Combined Pipeline (ArrayList + LinkedList + HashMap + RBTree | 15 iters)",
+                "5. Combined Pipeline (JLArrayList + JLLinkedList + JLHashMap + JLRBTree | 15 iters)",
                 measure("All .jless (Zero-GC)", 6, 15, true, () ->
-                        ArrayList.benchmarkPointArray(pipeArr)
-                                + LinkedList.benchmarkPointLinkedList(pipeLl)
-                                + HashMap.benchmarkPointHashMap(pipeHm, pipeHm)
-                                + RBTree.buildAndQueryChecksum(pipeRb, pipeRb)),
+                        JLArrayList.benchmarkPointArray(pipeArr)
+                                + JLLinkedList.benchmarkPointLinkedList(pipeLl)
+                                + JLHashMap.benchmarkPointHashMap(pipeHm, pipeHm)
+                                + JLRBTree.buildAndQueryChecksum(pipeRb, pipeRb)),
                 measure("All JDK Collections (GC)", 6, 15, false, () ->
                         javaArrayListBench(pipeArr)
                                 + javaLinkedListBench(pipeLl)
@@ -454,12 +457,12 @@ public class App {
                                 + javaTreeMapBench(pipeRb, pipeRb))
         );
 
-        // 6. Auto-Scoped Stateful RBTree (ZERO open(), ZERO close(), ZERO long root!)
+        // 6. Auto-Scoped Stateful JLRBTree (ZERO open(), ZERO close(), ZERO long root!)
         long arenaN = 50_000;
         printSuite(
-                "6. Auto-Scoped Stateful RBTree (50k Java->.jless inserts + 50k lookups | NO open/root!)",
-                measure("Auto-Scoped RBTree (ZeroGC)", 4, 10, true, () -> {
-                    RBTree tree = RBTree.create();
+                "6. Auto-Scoped Stateful JLRBTree (50k Java->.jless inserts + 50k lookups | NO open/root!)",
+                measure("Auto-Scoped JLRBTree(ZeroGC)", 4, 10, true, () -> {
+                    JLRBTree tree = JLRBTree.create();
                     for (long i = 0; i < arenaN; i++) {
                         long k = (i * 2654435761L) % 1000000007L;
                         tree.insert(k, k * 3L + 7L);

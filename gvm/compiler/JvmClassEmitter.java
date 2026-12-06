@@ -19,6 +19,7 @@ import java.util.*;
 public final class JvmClassEmitter {
     private static final String RT_INTERNAL = "gvm/runtime/GvmRuntime";
     private static final String RT_DESC = "L" + RT_INTERNAL + ";";
+    private static final String SEG_DESC = "Ljava/lang/foreign/MemorySegment;";
     private static final String ARENA_INTERNAL = "gvm/runtime/GvmArena";
     private static final String ARENA_DESC = "L" + ARENA_INTERNAL + ";";
     private static final String MANAGED_INTERNAL = "gvm/runtime/GvmManaged";
@@ -203,6 +204,14 @@ public final class JvmClassEmitter {
             data[len++] = (byte) v;
         }
 
+        void patchI2(int offset, int v) {
+            if (v < -32768 || v > 32767) {
+                throw new IllegalStateException("Short branch offset overflow: " + v);
+            }
+            data[offset] = (byte) (v >>> 8);
+            data[offset + 1] = (byte) v;
+        }
+
         void patchI4(int offset, int v) {
             data[offset] = (byte) (v >>> 24);
             data[offset + 1] = (byte) (v >>> 16);
@@ -301,6 +310,7 @@ public final class JvmClassEmitter {
     private final ConstantPool cp = new ConstantPool();
     private final List<MethodRec> methods = new ArrayList<>();
     private boolean hasManagedObjectApi = false;
+    private boolean[] fnAllocates;
 
     public JvmClassEmitter(Module module, String className) {
         this.module = module;
@@ -365,8 +375,38 @@ public final class JvmClassEmitter {
         return fn.arenaRegion >= 0 && !fn.paramTypes.isEmpty() && fn.paramTypes.get(0).isRef();
     }
 
+    private void computeAllocatingFunctions() {
+        int n = module.functions.size();
+        fnAllocates = new boolean[n];
+        for (int i = 0; i < n; i++) {
+            for (Instruction ins : module.functions.get(i).code) {
+                switch (ins.op) {
+                    case ALLOC_STRUCT, VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT,
+                         VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT, VEC_EMPLACE_STRUCT,
+                         STR_CONCAT, MAP_NEW, UNION_PACK -> fnAllocates[i] = true;
+                    default -> {}
+                }
+            }
+        }
+        boolean changed;
+        do {
+            changed = false;
+            for (int i = 0; i < n; i++) {
+                if (fnAllocates[i]) continue;
+                for (Instruction ins : module.functions.get(i).code) {
+                    if (ins.op == Op.INVOKE && fnAllocates[(int) ins.arg0]) {
+                        fnAllocates[i] = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        } while (changed);
+    }
+
     public byte[] emitClassBytes() {
         Verifier.verifyModule(module);
+        computeAllocatingFunctions();
         String prefix = simpleName + "__";
         for (FunctionDef fn : module.functions) {
             if (fn.name.startsWith(prefix) && !fn.name.substring(prefix.length()).startsWith("init_")
@@ -529,7 +569,38 @@ public final class JvmClassEmitter {
         Map<Integer, FrameState> states = Verifier.analyzeFunction(module, fn);
         int nParams = fn.paramTypes.size();
         int rtSlot = 2 * nParams + fn.numRegions;
-        int totalLocals = rtSlot + 1 + 2 * (fn.localTypes.size() - nParams);
+        int localBase = rtSlot + 1 + 2 * (fn.localTypes.size() - nParams);
+
+        // Optimization #2: Hoist MemorySegment per accessed region into a JVM local variable
+        boolean[] regionAccessed = new boolean[fn.numRegions];
+        for (int i = 0; i < fn.code.size(); i++) {
+            Instruction ins = fn.code.get(i);
+            FrameState st = states.get(i);
+            if (st == null) continue;
+            switch (ins.op) {
+                case GET_FIELD, VEC_LEN -> {
+                    ValueType vt = st.stack.get(st.stack.size() - 1).vtype();
+                    if (vt.region() >= 0 && vt.region() < fn.numRegions) regionAccessed[vt.region()] = true;
+                }
+                case SET_FIELD, VEC_GET_I64, VEC_GET_F64, VEC_GET_ELEM_REF -> {
+                    ValueType vt = st.stack.get(st.stack.size() - 2).vtype();
+                    if (vt.region() >= 0 && vt.region() < fn.numRegions) regionAccessed[vt.region()] = true;
+                }
+                case VEC_SET_I64, VEC_SET_F64 -> {
+                    ValueType vt = st.stack.get(st.stack.size() - 3).vtype();
+                    if (vt.region() >= 0 && vt.region() < fn.numRegions) regionAccessed[vt.region()] = true;
+                }
+                default -> {}
+            }
+        }
+        int[] segSlot = new int[fn.numRegions];
+        Arrays.fill(segSlot, -1);
+        int totalLocals = localBase;
+        for (int r = 0; r < fn.numRegions; r++) {
+            if (regionAccessed[r]) {
+                segSlot[r] = totalLocals++;
+            }
+        }
 
         int maxGvmStack = 0;
         for (FrameState fs : states.values()) maxGvmStack = Math.max(maxGvmStack, fs.stack.size());
@@ -541,8 +612,19 @@ public final class JvmClassEmitter {
         }
 
         CodeBuf cb = new CodeBuf(cp);
+        // Load hoisted MemorySegment locals once at function entry
+        for (int r = 0; r < fn.numRegions; r++) {
+            if (segSlot[r] >= 0) {
+                cb.varOp(OP_ILOAD, 2 * nParams + r);
+                cb.varOp(OP_ALOAD, rtSlot);
+                cb.invokestatic(RT_INTERNAL, "stackSeg", "(I" + RT_DESC + ")" + SEG_DESC);
+                cb.varOp(OP_ASTORE, segSlot[r]);
+            }
+        }
+
         int[] pcOffsets = new int[fn.code.size()];
-        List<int[]> patchSites = new ArrayList<>();
+        List<int[]> patchSites4 = new ArrayList<>();
+        List<int[]> patchSites2 = new ArrayList<>();
 
         int pc = 0;
         int nCode = fn.code.size();
@@ -552,7 +634,7 @@ public final class JvmClassEmitter {
             FrameState st = states.get(pc);
             if (st == null) { pc++; continue; }
 
-            // Peephole fusion: VEC_GET_ELEM_REF followed directly by GET_FIELD
+            // Optimization #3a: Peephole fusion of VEC_GET_ELEM_REF + GET_FIELD (using hoisted MemorySegment)
             if (ins.op == Op.VEC_GET_ELEM_REF
                     && pc + 1 < nCode
                     && !jumpTargets.contains(pc + 1)
@@ -560,16 +642,100 @@ public final class JvmClassEmitter {
                 Instruction nxt = fn.code.get(pc + 1);
                 StructDef sd = module.structs.get((int) ins.arg0);
                 ValueType ft = sd.fields.get((int) nxt.arg0).vtype;
+                ValueType vecVt = st.stack.get(st.stack.size() - 2).vtype();
+                int r = vecVt.region();
                 cb.pushInt(sd.byteSize);
                 cb.pushInt(nxt.arg1);
-                cb.varOp(OP_ALOAD, rtSlot);
-                if (ft.kind() == TypeKind.F64) {
-                    cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64", "(JJII" + RT_DESC + ")D");
+                if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                    cb.varOp(OP_ALOAD, segSlot[r]);
+                    if (ft.kind() == TypeKind.F64) {
+                        cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64Seg", "(JJII" + SEG_DESC + ")D");
+                    } else {
+                        cb.invokestatic(RT_INTERNAL, "vecGetStructFieldSeg", "(JJII" + SEG_DESC + ")J");
+                    }
                 } else {
-                    cb.invokestatic(RT_INTERNAL, "vecGetStructField", "(JJII" + RT_DESC + ")J");
+                    cb.varOp(OP_ALOAD, rtSlot);
+                    if (ft.kind() == TypeKind.F64) {
+                        cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64", "(JJII" + RT_DESC + ")D");
+                    } else {
+                        cb.invokestatic(RT_INTERNAL, "vecGetStructField", "(JJII" + RT_DESC + ")J");
+                    }
                 }
                 pc += 2;
                 continue;
+            }
+
+            // Optimization #3b: Peephole fusion of VEC_GET_ELEM_REF + simple value push + SET_FIELD
+            if (ins.op == Op.VEC_GET_ELEM_REF
+                    && pc + 2 < nCode
+                    && !jumpTargets.contains(pc + 1)
+                    && !jumpTargets.contains(pc + 2)
+                    && fn.code.get(pc + 2).op == Op.SET_FIELD) {
+                Instruction valIns = fn.code.get(pc + 1);
+                if (valIns.op == Op.PUSH_I64 || valIns.op == Op.PUSH_F64 || valIns.op == Op.PUSH_BOOL || valIns.op == Op.LOAD_LOCAL) {
+                    Instruction setIns = fn.code.get(pc + 2);
+                    StructDef sd = module.structs.get((int) ins.arg0);
+                    ValueType vecVt = st.stack.get(st.stack.size() - 2).vtype();
+                    int r = vecVt.region();
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        boolean isF64 = false;
+                        switch (valIns.op) {
+                            case PUSH_I64 -> cb.pushLong(valIns.arg0);
+                            case PUSH_F64 -> { cb.pushDouble(Double.longBitsToDouble(valIns.arg0)); isF64 = true; }
+                            case PUSH_BOOL -> cb.pushLong(valIns.arg0 != 0 ? 1L : 0L);
+                            case LOAD_LOCAL -> {
+                                int lidx = (int) valIns.arg0;
+                                int lslot = lidx < nParams ? 2 * lidx : rtSlot + 1 + 2 * (lidx - nParams);
+                                isF64 = fn.localTypes.get(lidx).kind() == TypeKind.F64;
+                                cb.varOp(isF64 ? OP_DLOAD : OP_LLOAD, lslot);
+                            }
+                            default -> {}
+                        }
+                        cb.pushInt(sd.byteSize);
+                        cb.pushInt(setIns.arg1);
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        if (isF64) {
+                            cb.invokestatic(RT_INTERNAL, "vecSetStructFieldF64Seg", "(JJDII" + SEG_DESC + ")V");
+                        } else {
+                            cb.invokestatic(RT_INTERNAL, "vecSetStructFieldSeg", "(JJJII" + SEG_DESC + ")V");
+                        }
+                        pc += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // Optimization #3c: Fuse compare + JMP_IF_FALSE directly into single LCMP/DCMP + IFxx (4B vs 21B!)
+            if (pc + 1 < nCode
+                    && !jumpTargets.contains(pc + 1)
+                    && fn.code.get(pc + 1).op == Op.JMP_IF_FALSE) {
+                int targetPc = (int) fn.code.get(pc + 1).arg0;
+                int cmpOp = -1;
+                int invBranch = -1;
+                switch (ins.op) {
+                    case EQ -> { cmpOp = OP_LCMP; invBranch = OP_IFNE; }
+                    case NEQ -> { cmpOp = OP_LCMP; invBranch = OP_IFEQ; }
+                    case LT -> { cmpOp = OP_LCMP; invBranch = OP_IFGE; }
+                    case LE -> { cmpOp = OP_LCMP; invBranch = OP_IFGT; }
+                    case GT -> { cmpOp = OP_LCMP; invBranch = OP_IFLE; }
+                    case GE -> { cmpOp = OP_LCMP; invBranch = OP_IFLT; }
+                    case FEQ -> { cmpOp = OP_DCMPG; invBranch = OP_IFNE; }
+                    case FNEQ -> { cmpOp = OP_DCMPL; invBranch = OP_IFEQ; }
+                    case FLT -> { cmpOp = OP_DCMPG; invBranch = OP_IFGE; }
+                    case FLE -> { cmpOp = OP_DCMPG; invBranch = OP_IFGT; }
+                    case FGT -> { cmpOp = OP_DCMPL; invBranch = OP_IFLE; }
+                    case FGE -> { cmpOp = OP_DCMPL; invBranch = OP_IFLT; }
+                    default -> {}
+                }
+                if (cmpOp >= 0) {
+                    cb.u1(cmpOp);
+                    int site = cb.pos();
+                    cb.u1(invBranch);
+                    cb.i2(0);
+                    patchSites2.add(new int[]{site, targetPc});
+                    pc += 2;
+                    continue;
+                }
             }
 
             switch (ins.op) {
@@ -618,19 +784,17 @@ public final class JvmClassEmitter {
                 case F64_TO_I64 -> cb.u1(OP_D2L);
                 case JMP -> {
                     int site = cb.pos();
-                    cb.u1(OP_GOTO_W);
-                    cb.i4(0);
-                    patchSites.add(new int[]{site, (int) ins.arg0});
+                    cb.u1(OP_GOTO);
+                    cb.i2(0);
+                    patchSites2.add(new int[]{site, (int) ins.arg0});
                 }
                 case JMP_IF_FALSE -> {
                     cb.u1(OP_LCONST_0);
                     cb.u1(OP_LCMP);
-                    cb.u1(OP_IFNE);
-                    cb.i2(8);
                     int site = cb.pos();
-                    cb.u1(OP_GOTO_W);
-                    cb.i4(0);
-                    patchSites.add(new int[]{site, (int) ins.arg0});
+                    cb.u1(OP_IFEQ);
+                    cb.i2(0);
+                    patchSites2.add(new int[]{site, (int) ins.arg0});
                 }
                 case MARK -> {
                     cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
@@ -643,26 +807,43 @@ public final class JvmClassEmitter {
                     cb.invokestatic(RT_INTERNAL, "reset", "(I" + RT_DESC + ")V");
                 }
                 case ALLOC_STRUCT -> {
+                    int r = (int) ins.arg0;
                     int sz = module.structs.get(ins.arg1).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.pushInt(sz);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "allocStruct", "(II" + RT_DESC + ")J");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case GET_FIELD -> {
                     ValueType refVt = st.stack.get(st.stack.size() - 1).vtype();
                     ValueType ft = module.structs.get(refVt.structIdx()).fields.get((int) ins.arg0).vtype;
+                    int r = refVt.region();
                     cb.pushInt(ins.arg1);
-                    cb.varOp(OP_ALOAD, rtSlot);
-                    if (ft.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "getFieldF64", "(JI" + RT_DESC + ")D");
-                    else cb.invokestatic(RT_INTERNAL, "getField", "(JI" + RT_DESC + ")J");
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        if (ft.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "getFieldF64Seg", "(JI" + SEG_DESC + ")D");
+                        else cb.invokestatic(RT_INTERNAL, "getFieldSeg", "(JI" + SEG_DESC + ")J");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        if (ft.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "getFieldF64", "(JI" + RT_DESC + ")D");
+                        else cb.invokestatic(RT_INTERNAL, "getField", "(JI" + RT_DESC + ")J");
+                    }
                 }
                 case SET_FIELD -> {
+                    ValueType refVt = st.stack.get(st.stack.size() - 2).vtype();
                     ValueType valVt = st.stack.get(st.stack.size() - 1).vtype();
+                    int r = refVt.region();
                     cb.pushInt(ins.arg1);
-                    cb.varOp(OP_ALOAD, rtSlot);
-                    if (valVt.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "setFieldF64", "(JDI" + RT_DESC + ")V");
-                    else cb.invokestatic(RT_INTERNAL, "setField", "(JJI" + RT_DESC + ")V");
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        if (valVt.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "setFieldF64Seg", "(JDI" + SEG_DESC + ")V");
+                        else cb.invokestatic(RT_INTERNAL, "setFieldSeg", "(JJI" + SEG_DESC + ")V");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        if (valVt.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "setFieldF64", "(JDI" + RT_DESC + ")V");
+                        else cb.invokestatic(RT_INTERNAL, "setField", "(JJI" + RT_DESC + ")V");
+                    }
                 }
                 case GET_SUBSTRUCT_REF -> {
                     if (ins.arg1 != 0) { cb.pushLong(ins.arg1); cb.u1(OP_LADD); }
@@ -674,9 +855,11 @@ public final class JvmClassEmitter {
                     cb.invokestatic(RT_INTERNAL, "copyStruct", "(JJI" + RT_DESC + ")V");
                 }
                 case VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    int r = (int) ins.arg0;
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecOpen", "(I" + RT_DESC + ")J");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case VEC_RESUME_I64, VEC_RESUME_F64 -> {
                     cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
@@ -692,37 +875,103 @@ public final class JvmClassEmitter {
                     cb.invokestatic(RT_INTERNAL, "vecResume", "(JII" + RT_DESC + ")V");
                 }
                 case VEC_PUSH_I64 -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    int r = (int) ins.arg0;
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecPushI64", "(JI" + RT_DESC + ")V");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case VEC_PUSH_F64 -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    int r = (int) ins.arg0;
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecPushF64", "(DI" + RT_DESC + ")V");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case VEC_PUSH_STRUCT -> {
+                    int r = (int) ins.arg0;
                     int sz = module.structs.get(ins.arg1).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.pushInt(sz);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecPushStruct", "(JII" + RT_DESC + ")V");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
+                }
+                case VEC_EMPLACE_STRUCT -> {
+                    int r = (int) ins.arg0;
+                    int sz = module.structs.get(ins.arg1).byteSize;
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.pushInt(sz);
+                    cb.varOp(OP_ALOAD, rtSlot);
+                    cb.invokestatic(RT_INTERNAL, "vecEmplaceStruct", "(II" + RT_DESC + ")J");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case VEC_CLOSE -> {
                     cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecClose", "(I" + RT_DESC + ")V");
                 }
-                case VEC_LEN -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "vecLen", "(J" + RT_DESC + ")J"); }
-                case VEC_GET_I64 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "vecGetI64", "(JJ" + RT_DESC + ")J"); }
-                case VEC_SET_I64 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "vecSetI64", "(JJJ" + RT_DESC + ")V"); }
-                case VEC_GET_F64 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "vecGetF64", "(JJ" + RT_DESC + ")D"); }
-                case VEC_SET_F64 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "vecSetF64", "(JJD" + RT_DESC + ")V"); }
+                case VEC_LEN -> {
+                    int r = st.stack.get(st.stack.size() - 1).vtype().region();
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        cb.invokestatic(RT_INTERNAL, "vecLenSeg", "(J" + SEG_DESC + ")J");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecLen", "(J" + RT_DESC + ")J");
+                    }
+                }
+                case VEC_GET_I64 -> {
+                    int r = st.stack.get(st.stack.size() - 2).vtype().region();
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        cb.invokestatic(RT_INTERNAL, "vecGetI64Seg", "(JJ" + SEG_DESC + ")J");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecGetI64", "(JJ" + RT_DESC + ")J");
+                    }
+                }
+                case VEC_SET_I64 -> {
+                    int r = st.stack.get(st.stack.size() - 3).vtype().region();
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        cb.invokestatic(RT_INTERNAL, "vecSetI64Seg", "(JJJ" + SEG_DESC + ")V");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecSetI64", "(JJJ" + RT_DESC + ")V");
+                    }
+                }
+                case VEC_GET_F64 -> {
+                    int r = st.stack.get(st.stack.size() - 2).vtype().region();
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        cb.invokestatic(RT_INTERNAL, "vecGetF64Seg", "(JJ" + SEG_DESC + ")D");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecGetF64", "(JJ" + RT_DESC + ")D");
+                    }
+                }
+                case VEC_SET_F64 -> {
+                    int r = st.stack.get(st.stack.size() - 3).vtype().region();
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        cb.invokestatic(RT_INTERNAL, "vecSetF64Seg", "(JJD" + SEG_DESC + ")V");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecSetF64", "(JJD" + RT_DESC + ")V");
+                    }
+                }
                 case VEC_GET_ELEM_REF -> {
                     int sz = module.structs.get((int) ins.arg0).byteSize;
+                    int r = st.stack.get(st.stack.size() - 2).vtype().region();
                     cb.pushInt(sz);
-                    cb.varOp(OP_ALOAD, rtSlot);
-                    cb.invokestatic(RT_INTERNAL, "vecGetElemRef", "(JJI" + RT_DESC + ")J");
+                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        cb.varOp(OP_ALOAD, segSlot[r]);
+                        cb.invokestatic(RT_INTERNAL, "vecGetElemRefSeg", "(JJI" + SEG_DESC + ")J");
+                    } else {
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecGetElemRef", "(JJI" + RT_DESC + ")J");
+                    }
                 }
                 case PUSH_STR_LIT -> {
                     cb.getstatic(className, "_gvm$strings", "[J");
@@ -730,41 +979,54 @@ public final class JvmClassEmitter {
                     cb.u1(OP_LALOAD);
                 }
                 case STR_CONCAT -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    int r = (int) ins.arg0;
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "strConcat", "(JJI" + RT_DESC + ")J");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case STR_LEN -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "strLen", "(J" + RT_DESC + ")J"); }
                 case STR_EQ -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "strEq", "(JJ" + RT_DESC + ")J"); }
                 case MAP_NEW -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    int r = (int) ins.arg0;
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.pushInt(ins.arg1);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "mapNew", "(II" + RT_DESC + ")J");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case MAP_SET -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "mapSet", "(JJJ" + RT_DESC + ")V"); }
                 case MAP_GET -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "mapGet", "(JJ" + RT_DESC + ")J"); }
                 case MAP_LEN -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "mapLen", "(J" + RT_DESC + ")J"); }
                 case MAP_DELETE -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "mapDelete", "(JJ" + RT_DESC + ")V"); }
                 case UNION_PACK -> {
+                    int r = (int) ins.arg0;
                     int uidx = ins.arg1 >> 8;
                     int tag = ins.arg1 & 0xFF;
                     UnionDef ud = module.unions.get(uidx);
                     int srcSz = module.structs.get(ud.implStructs.get(tag)).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.varOp(OP_ILOAD, 2 * nParams + r);
                     cb.pushInt(ud.byteSize);
                     cb.pushInt(tag);
                     cb.pushInt(srcSz);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "unionPack", "(JIIII" + RT_DESC + ")J");
+                    reloadSegIfHoisted(cb, r, nParams, rtSlot, segSlot);
                 }
                 case UNION_TAG -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "unionTag", "(J" + RT_DESC + ")J"); }
                 case UNION_UNPACK -> { cb.pushLong(8L); cb.u1(OP_LADD); }
                 case INVOKE -> {
-                    FunctionDef callee = module.functions.get((int) ins.arg0);
+                    int calleeIdx = (int) ins.arg0;
+                    FunctionDef callee = module.functions.get(calleeIdx);
                     for (int cr : ins.regionMap) cb.varOp(OP_ILOAD, 2 * nParams + cr);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(className, "_gvm$" + callee.name, internalFnDesc(callee));
+                    if (fnAllocates[calleeIdx]) {
+                        Set<Integer> reloaded = new HashSet<>();
+                        for (int cr : ins.regionMap) {
+                            if (reloaded.add(cr)) reloadSegIfHoisted(cb, cr, nParams, rtSlot, segSlot);
+                        }
+                    }
                 }
                 case RET -> cb.u1(fn.returnTypes.get(0).kind() == TypeKind.F64 ? OP_DRETURN : OP_LRETURN);
                 case RET_VOID -> cb.u1(OP_RETURN);
@@ -777,13 +1039,27 @@ public final class JvmClassEmitter {
             pc++;
         }
 
-        for (int[] ps : patchSites) {
+        for (int[] ps : patchSites4) {
             int site = ps[0];
             int targetPc = ps[1];
             cb.patchI4(site + 1, pcOffsets[targetPc] - site);
         }
+        for (int[] ps : patchSites2) {
+            int site = ps[0];
+            int targetPc = ps[1];
+            cb.patchI2(site + 1, pcOffsets[targetPc] - site);
+        }
 
         methods.add(new MethodRec(ACC_PUBLIC | ACC_STATIC, "_gvm$" + fn.name, internalFnDesc(fn), cb.toBytes(), maxJvmStack, totalLocals));
+    }
+
+    private void reloadSegIfHoisted(CodeBuf cb, int r, int nParams, int rtSlot, int[] segSlot) {
+        if (r >= 0 && r < segSlot.length && segSlot[r] >= 0) {
+            cb.varOp(OP_ILOAD, 2 * nParams + r);
+            cb.varOp(OP_ALOAD, rtSlot);
+            cb.invokestatic(RT_INTERNAL, "stackSeg", "(I" + RT_DESC + ")" + SEG_DESC);
+            cb.varOp(OP_ASTORE, segSlot[r]);
+        }
     }
 
     private void maybeEmitPublicBridge(FunctionDef fn) {
@@ -1060,6 +1336,56 @@ public final class JvmClassEmitter {
                 Math.max(16, fn.paramTypes.size() * 2 + fn.numRegions + 6),
                 nextSlot + 2,
                 List.of(new ExcEntry(tryStart, tryEnd, handlerPc, 0))
+        ));
+
+        // Optimization #4: Zero-branch fast bridge `<javaName>$pooled` for GvmScopeOptimizer-owned local pooled arenas
+        // (skips isAutoManaged check, validateRef, and try/finally leave — 100% C2-inlined!)
+        CodeBuf fb = new CodeBuf(cp);
+        int fRtSlot = nextSlot; // reuse free local slot
+        fb.varOp(OP_ALOAD, 0);
+        fb.invokevirtual(ARENA_INTERNAL, "pooledRuntime", "()" + RT_DESC);
+        fb.varOp(OP_ASTORE, fRtSlot);
+        for (int i = 0; i < fn.paramTypes.size(); i++) {
+            ValueType pt = fn.paramTypes.get(i);
+            int slot = inSlots[i + 1];
+            if (pt.kind() == TypeKind.F64) fb.varOp(OP_DLOAD, slot);
+            else if (pt.kind() == TypeKind.BOOL) { fb.varOp(OP_ILOAD, slot); fb.u1(OP_I2L); }
+            else fb.varOp(OP_LLOAD, slot);
+        }
+        for (int r = 0; r < fn.numRegions; r++) {
+            if (r == fn.arenaRegion) {
+                fb.varOp(OP_ALOAD, 0);
+                fb.invokevirtual(ARENA_INTERNAL, "pooledStackId", "()I");
+            } else {
+                fb.pushInt(r - 1);
+            }
+        }
+        fb.varOp(OP_ALOAD, fRtSlot);
+        fb.invokestatic(className, "_gvm$" + fn.name, internalFnDesc(fn));
+        if (retVt.kind() == TypeKind.VOID) {
+            fb.u1(OP_RETURN);
+        } else if (retVt.kind() == TypeKind.F64) {
+            fb.u1(OP_DRETURN);
+        } else if (retVt.kind() == TypeKind.BOOL) {
+            fb.u1(OP_LCONST_0);
+            fb.u1(OP_LCMP);
+            fb.u1(OP_IFEQ);
+            fb.i2(7);
+            fb.u1(OP_ICONST_1);
+            fb.u1(OP_GOTO);
+            fb.i2(4);
+            fb.u1(OP_ICONST_0);
+            fb.u1(OP_IRETURN);
+        } else {
+            fb.u1(OP_LRETURN);
+        }
+        methods.add(new MethodRec(
+                ACC_PUBLIC | ACC_STATIC,
+                javaName + "$pooled",
+                bridgeDesc,
+                fb.toBytes(),
+                Math.max(16, fn.paramTypes.size() * 2 + fn.numRegions + 6),
+                fRtSlot + 2
         ));
     }
 

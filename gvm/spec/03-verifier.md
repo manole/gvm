@@ -71,7 +71,7 @@ When storing a reference `val` into a struct `ref`:
 While `open_vecs[r] is not None`:
 * No `VEC_OPEN_* r`, `VEC_RESUME_* r`, `ALLOC_STRUCT r`, `MAP_NEW r`, `STR_CONCAT r`, `UNION_PACK r`, `MARK r`, or `RESET r` may execute on `r`.
 * `VEC_RESUME_* r` requires `open_vecs[r] is None` and a matching `ref<r, vec<T>>` on top of the operand stack; it marks `open_vecs[r]` active until a matching `VEC_CLOSE r`.
-* Only `VEC_PUSH_* r` (matching the open vec's element type) and `VEC_CLOSE r` may mutate `r`'s bump pointer.
+* Only `VEC_PUSH_* r` / `VEC_EMPLACE_STRUCT r` (matching the open vec's element type) and `VEC_CLOSE r` may mutate `r`'s bump pointer. `VEC_EMPLACE_STRUCT r, sidx` pushes `ref<r, sidx>` at `mark_depth = marks[r]` for direct in-place field initialization.
 * Read/in-place-write operations (`VEC_LEN`, `VEC_GET_*`, `VEC_SET_*`, `VEC_GET_ELEM_REF`, `GET_FIELD`, `SET_FIELD`) **are allowed** on `r` because `r`'s base address never moves and `len` is updated on every push.
 
 ### Invariant 5 — Sub-Object Lifetime Inheritance

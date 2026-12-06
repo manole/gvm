@@ -54,11 +54,13 @@ public final class GvmScopeOptimizer {
 
     private enum OpKind { STATIC_BRIDGE, OFF_HEAP_BYTES, TO_STRING }
 
-    private record InstanceOp(OpKind kind, MethodTypeDesc staticMtd) {}
+    private record InstanceOp(OpKind kind, String targetName, MethodTypeDesc staticMtd) {}
+
+    private record FactoryInfo(String targetName, MethodTypeDesc staticMtd) {}
 
     private record ManagedClassInfo(
             String internalName,
-            Map<String, MethodTypeDesc> factories,
+            Map<String, FactoryInfo> factories,
             Map<String, InstanceOp> instanceOps
     ) {}
 
@@ -93,6 +95,7 @@ public final class GvmScopeOptimizer {
         final int createIdx;  // >= 0 if local creation
         final int storeIdx;   // >= 0 if local creation
         final InvokeInstruction createInv;
+        final String staticCreateName;
         final MethodTypeDesc staticCreateMtd;
         boolean escaped = false;
         String escapeReason = null;
@@ -101,7 +104,7 @@ public final class GvmScopeOptimizer {
 
         // Local creation candidate
         Candidate(int id, int slot, String owner, ManagedClassInfo info, int createIdx, int storeIdx,
-                  InvokeInstruction createInv, MethodTypeDesc staticCreateMtd) {
+                  InvokeInstruction createInv, String staticCreateName, MethodTypeDesc staticCreateMtd) {
             this.id = id;
             this.slot = slot;
             this.owner = owner;
@@ -111,6 +114,7 @@ public final class GvmScopeOptimizer {
             this.createIdx = createIdx;
             this.storeIdx = storeIdx;
             this.createInv = createInv;
+            this.staticCreateName = staticCreateName;
             this.staticCreateMtd = staticCreateMtd;
         }
 
@@ -125,6 +129,7 @@ public final class GvmScopeOptimizer {
             this.createIdx = -1;
             this.storeIdx = -1;
             this.createInv = null;
+            this.staticCreateName = null;
             this.staticCreateMtd = null;
         }
 
@@ -461,12 +466,12 @@ public final class GvmScopeOptimizer {
             }
         }
 
-        Map<String, MethodTypeDesc> factories = new HashMap<>();
+        Map<String, FactoryInfo> factories = new HashMap<>();
         Map<String, InstanceOp> instanceOps = new HashMap<>();
 
         for (MethodModel mm : cm.methods()) {
             String name = mm.methodName().stringValue();
-            if (name.startsWith("_gvm$") || name.equals("<init>") || name.equals("<clinit>")) continue;
+            if (name.startsWith("_gvm$") || name.endsWith("$pooled") || name.equals("<init>") || name.equals("<clinit>")) continue;
             MethodTypeDesc mtd = mm.methodTypeSymbol();
             boolean isStatic = (mm.flags().flagsMask() & ClassFile.ACC_STATIC) != 0;
 
@@ -476,15 +481,17 @@ public final class GvmScopeOptimizer {
                 arenaParams.addAll(mtd.parameterList());
                 MethodTypeDesc staticArenaMtd = MethodTypeDesc.of(ConstantDescs.CD_long, arenaParams);
                 if (staticMethods.contains(name + staticArenaMtd.descriptorString())) {
-                    factories.put(name + mtd.descriptorString(), staticArenaMtd);
+                    String targetName = staticMethods.contains(name + "$pooled" + staticArenaMtd.descriptorString())
+                            ? name + "$pooled" : name;
+                    factories.put(name + mtd.descriptorString(), new FactoryInfo(targetName, staticArenaMtd));
                 }
             } else if (!isStatic) {
                 if (name.equals("offHeapBytes") && mtd.descriptorString().equals("()J")) {
-                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.OFF_HEAP_BYTES, null));
+                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.OFF_HEAP_BYTES, null, null));
                     continue;
                 }
                 if (name.equals("toString") && mtd.descriptorString().equals("()Ljava/lang/String;")) {
-                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.TO_STRING, null));
+                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.TO_STRING, null, null));
                     continue;
                 }
                 List<ClassDesc> arenaParams = new ArrayList<>();
@@ -493,7 +500,10 @@ public final class GvmScopeOptimizer {
                 arenaParams.addAll(mtd.parameterList());
                 MethodTypeDesc staticArenaMtd = MethodTypeDesc.of(mtd.returnType(), arenaParams);
                 if (staticMethods.contains(name + staticArenaMtd.descriptorString())) {
-                    instanceOps.put(name + mtd.descriptorString(), new InstanceOp(OpKind.STATIC_BRIDGE, staticArenaMtd));
+                    String targetName = staticMethods.contains(name + "$pooled" + staticArenaMtd.descriptorString())
+                            ? name + "$pooled" : name;
+                    instanceOps.put(name + mtd.descriptorString(),
+                            new InstanceOp(OpKind.STATIC_BRIDGE, targetName, staticArenaMtd));
                 }
             }
         }
@@ -572,8 +582,8 @@ public final class GvmScopeOptimizer {
                 ManagedClassInfo info = managedClasses.get(owner);
                 if (info == null) continue;
                 String sig = inv.name().stringValue() + inv.type().stringValue();
-                MethodTypeDesc staticCreateMtd = info.factories().get(sig);
-                if (staticCreateMtd == null) continue;
+                FactoryInfo fi = info.factories().get(sig);
+                if (fi == null) continue;
 
                 int j = i + 1;
                 while (j < n && (elems.get(j) instanceof LineNumber
@@ -583,13 +593,15 @@ public final class GvmScopeOptimizer {
                 }
                 if (j < n && elems.get(j) instanceof StoreInstruction st && st.typeKind() == TypeKind.REFERENCE) {
                     int slot = st.slot();
-                    Candidate c = new Candidate(allCandidates.size(), slot, owner, info, i, j, inv, staticCreateMtd);
+                    Candidate c = new Candidate(allCandidates.size(), slot, owner, info, i, j, inv,
+                            fi.targetName(), fi.staticMtd());
                     if (slot < paramSlots) {
                         c.escape("overwrites parameter slot");
                     }
                     allCandidates.add(c);
                 } else {
-                    Candidate c = new Candidate(allCandidates.size(), -1, owner, info, i, -1, inv, staticCreateMtd);
+                    Candidate c = new Candidate(allCandidates.size(), -1, owner, info, i, -1, inv,
+                            fi.targetName(), fi.staticMtd());
                     c.escape("unstored factory result (e.g. returned or passed directly)");
                     allCandidates.add(c);
                 }
@@ -1341,7 +1353,7 @@ public final class GvmScopeOptimizer {
         }
         cb.invokestatic(
                 ClassDesc.ofInternalName(createCand.owner),
-                createCand.createInv.name().stringValue(),
+                createCand.staticCreateName,
                 createCand.staticCreateMtd
         );
         cb.lstore(createCand.handleSlot);
@@ -1362,7 +1374,7 @@ public final class GvmScopeOptimizer {
             }
             case STATIC_BRIDGE -> cb.invokestatic(
                     ClassDesc.ofInternalName(invCand.owner),
-                    inv.name().stringValue(),
+                    op.targetName(),
                     op.staticMtd()
             );
         }

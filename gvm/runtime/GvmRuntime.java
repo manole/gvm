@@ -27,8 +27,8 @@ public final class GvmRuntime {
     private static final int MAP_HEADER_SIZE = 16;
     private static final int MAP_SLOT_SIZE = 24;
 
-    private static final ValueLayout.OfLong LONG_LE = ValueLayout.JAVA_LONG_UNALIGNED;
-    private static final ValueLayout.OfDouble DOUBLE_LE = ValueLayout.JAVA_DOUBLE_UNALIGNED;
+    private static final ValueLayout.OfLong LONG_LE = ValueLayout.JAVA_LONG;
+    private static final ValueLayout.OfDouble DOUBLE_LE = ValueLayout.JAVA_DOUBLE;
     private static final ValueLayout.OfByte BYTE = ValueLayout.JAVA_BYTE;
 
     // Shared static read-only segment for interned 'static String literals
@@ -329,6 +329,30 @@ public final class GvmRuntime {
         return ((long) sid << 56) | off;
     }
 
+    public static MemorySegment stackSeg(int sid, GvmRuntime rt) {
+        MemorySegment seg = rt.stacks[sid];
+        if (seg == null) {
+            seg = rt.ensureScratchStack(sid);
+        }
+        return seg;
+    }
+
+    public static long getFieldSeg(long ref, int byteOff, MemorySegment seg) {
+        return seg.get(LONG_LE, (ref & OFFSET_MASK) + byteOff);
+    }
+
+    public static void setFieldSeg(long ref, long val, int byteOff, MemorySegment seg) {
+        seg.set(LONG_LE, (ref & OFFSET_MASK) + byteOff, val);
+    }
+
+    public static double getFieldF64Seg(long ref, int byteOff, MemorySegment seg) {
+        return seg.get(DOUBLE_LE, (ref & OFFSET_MASK) + byteOff);
+    }
+
+    public static void setFieldF64Seg(long ref, double val, int byteOff, MemorySegment seg) {
+        seg.set(DOUBLE_LE, (ref & OFFSET_MASK) + byteOff, val);
+    }
+
     public static long getField(long ref, int byteOff, GvmRuntime rt) {
         int sid = (int) (ref >>> 56);
         long off = (ref & OFFSET_MASK) + byteOff;
@@ -435,6 +459,15 @@ public final class GvmRuntime {
         dstSeg.set(LONG_LE, rt.openVecHdr[sid], newLen);
     }
 
+    public static long vecEmplaceStruct(int sid, int byteSize, GvmRuntime rt) {
+        long dstOff = bump(sid, byteSize, rt);
+        MemorySegment dstSeg = rt.stacks[sid];
+        long newLen = rt.openVecLen[sid] + 1L;
+        rt.openVecLen[sid] = newLen;
+        dstSeg.set(LONG_LE, rt.openVecHdr[sid], newLen);
+        return ((long) sid << 56) | dstOff;
+    }
+
     public static void vecClose(int sid, GvmRuntime rt) {
         rt.openVecHdr[sid] = -1L;
         rt.openVecLen[sid] = 0L;
@@ -509,6 +542,91 @@ public final class GvmRuntime {
             throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
         }
         return seg.get(LONG_LE, off + 8L + idx * elemSize + fieldOff);
+    }
+
+    public static long vecLenSeg(long ref, MemorySegment seg) {
+        return seg.get(LONG_LE, ref & OFFSET_MASK);
+    }
+
+    public static long vecGetI64Seg(long ref, long idx, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        return seg.get(LONG_LE, off + 8L + (idx << 3));
+    }
+
+    public static void vecSetI64Seg(long ref, long idx, long val, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        seg.set(LONG_LE, off + 8L + (idx << 3), val);
+    }
+
+    public static double vecGetF64Seg(long ref, long idx, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        return seg.get(DOUBLE_LE, off + 8L + (idx << 3));
+    }
+
+    public static void vecSetF64Seg(long ref, long idx, double val, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        seg.set(DOUBLE_LE, off + 8L + (idx << 3), val);
+    }
+
+    public static long vecGetElemRefSeg(long ref, long idx, int elemSize, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        return (ref & ~OFFSET_MASK) | (off + 8L + idx * elemSize);
+    }
+
+    public static long vecGetStructFieldSeg(long ref, long idx, int elemSize, int fieldOff, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        return seg.get(LONG_LE, off + 8L + idx * elemSize + fieldOff);
+    }
+
+    public static double vecGetStructFieldF64Seg(long ref, long idx, int elemSize, int fieldOff, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        return seg.get(DOUBLE_LE, off + 8L + idx * elemSize + fieldOff);
+    }
+
+    public static void vecSetStructFieldSeg(long ref, long idx, long val, int elemSize, int fieldOff, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        seg.set(LONG_LE, off + 8L + idx * elemSize + fieldOff, val);
+    }
+
+    public static void vecSetStructFieldF64Seg(long ref, long idx, double val, int elemSize, int fieldOff, MemorySegment seg) {
+        long off = ref & OFFSET_MASK;
+        long len = seg.get(LONG_LE, off);
+        if (Long.compareUnsigned(idx, len) >= 0) {
+            throw new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+        }
+        seg.set(DOUBLE_LE, off + 8L + idx * elemSize + fieldOff, val);
     }
 
     public static double vecGetStructFieldF64(long ref, long idx, int elemSize, int fieldOff, GvmRuntime rt) {

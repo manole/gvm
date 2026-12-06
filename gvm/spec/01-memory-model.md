@@ -146,7 +146,7 @@ union I:      | tag: u64 | concrete class bytes (inline)    |
 | :--- | :--- |
 | Trees, linked lists, cyclic graphs (`Node next`) | Flat `ArrayList<Node>` arena on a Data Stack + `long` indices (`-1` = NIL) |
 | Per-request / per-frame heap allocations (`new Obj()`) | Dedicated Data Stack wrapped in `MARK` / `RESET` per request/iteration |
-| Local or long-lived indexes used from regular Java | Idiomatic `RBTree t = RBTree.create();` — `GvmScopeOptimizer` auto-injects pooled zero-GC arenas for locals (`0 B` heap) and keeps escaping instances on `Arena.ofAuto()` (or explicit `GvmArena.open()`) |
+| Local or long-lived indexes used from regular Java | Idiomatic `JLRBTree t = JLRBTree.create();` — `GvmScopeOptimizer` auto-injects pooled zero-GC arenas for locals (`0 B` heap) and keeps escaping instances on `Arena.ofAuto()` (or explicit `GvmArena.open()`) |
 | Generic containers (`ListNode<T>`, `MapSlot<K, V>`) | Compile-time monomorphized inline structs (`ListNode$Point` = 24B, `MapSlot$Long$Point` = 32B) |
 | Interface heap boxing (`Shape`) | `sealed interface` inline tagged union (`UNION_PACK` / `UNION_UNPACK`) |
 | Unstructured threads sharing mutable heap graphs | Scoped virtual threads (`StructuredTaskScope`, join before `RESET`) or flat byte-copy queues |

@@ -658,7 +658,7 @@ class TestGVM(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            rbtree_cls = Path(tmp) / "com" / "example" / "zerogc" / "RBTree.class"
+            rbtree_cls = Path(tmp) / "com" / "example" / "zerogc" / "JLRBTree.class"
             self.assertEqual(rbtree_cls.read_bytes()[:4], b"\xca\xfe\xba\xbe")
 
             # 3. Compile a regular Java caller & verify packaged .jless classes + static escape rejection
@@ -666,14 +666,14 @@ class TestGVM(unittest.TestCase):
             caller_src.write_text(
                 """
                 import com.example.zerogc.FastStats;
-                import com.example.zerogc.RBTree;
+                import com.example.zerogc.JLRBTree;
                 import gvm.compiler.Bytecode;
                 import gvm.compiler.Codegen;
                 import java.util.Arrays;
 
                 public class JavaCompilerCheck {
                     public static void main(String[] args) {
-                        System.out.println(RBTree.verifyTree(300));
+                        System.out.println(JLRBTree.verifyTree(300));
                         System.out.println(Arrays.toString(FastStats.filterPositive(new long[]{-1, 7, -4, 12})));
                         boolean rejectedEscape = false;
                         try {
@@ -724,24 +724,24 @@ class TestGVM(unittest.TestCase):
             self.assertIn("[Zero-GC .jless] Mixed Java + .jless Sample ready!", proc.stdout)
             self.assertIn("countDistinct               : 6", proc.stdout)
             self.assertIn("scoreBatch(100)             : 10650", proc.stdout)
-            self.assertIn("ArrayList<Long> test        : 3010", proc.stdout)
+            self.assertIn("JLArrayList<Long> test      : 3010", proc.stdout)
             self.assertIn("12-stack dynamic pool test  : 12000", proc.stdout)
-            self.assertIn("LinkedList<Long> test       : 10090", proc.stdout)
-            self.assertIn("HashMap<L,L> test           : 2501", proc.stdout)
-            self.assertIn("RBTree.verifyTree(2,000)    : true", proc.stdout)
+            self.assertIn("JLLinkedList<Long> test     : 10090", proc.stdout)
+            self.assertIn("JLHashMap<L,L> test         : 2501", proc.stdout)
+            self.assertIn("JLRBTree.verifyTree(2,000)  : true", proc.stdout)
             self.assertIn("GvmScopeOptimizer:", proc.stdout)
             self.assertIn("Auto-scoped @ZeroGc demo    : OK", proc.stdout)
-            self.assertIn("Escaping Arena.ofAuto() tree: RBTree[offHeap=", proc.stdout)
-            self.assertIn("300 live auto HashMaps      : sum=1345500", proc.stdout)
+            self.assertIn("Escaping Arena.ofAuto() tree: JLRBTree[offHeap=", proc.stdout)
+            self.assertIn("300 live auto JLHashMaps    : sum=1345500", proc.stdout)
             self.assertIn("GvmArena cross-arena guard  : true", proc.stdout)
             self.assertIn("GvmArena use-after-close    : true", proc.stdout)
             self.assertIn(".jless JVM Heap = 0 B", proc.stdout)
-            stub = sample / "build" / "generated-stubs" / "com" / "example" / "zerogc" / "HashMap.java"
+            stub = sample / "build" / "generated-stubs" / "com" / "example" / "zerogc" / "JLHashMap.java"
             self.assertTrue(stub.exists())
             stub_txt = stub.read_text(encoding="utf-8")
             self.assertIn("package com.example.zerogc;", stub_txt)
             self.assertIn("implements gvm.runtime.GvmManaged", stub_txt)
-            self.assertIn("public static HashMap create()", stub_txt)
+            self.assertIn("public static JLHashMap create()", stub_txt)
         finally:
             shutil.rmtree(sample / "build", ignore_errors=True)
 
@@ -787,33 +787,33 @@ class TestGVM(unittest.TestCase):
             app_src = Path(tmp) / "AutoMemTest.java"
             app_src.write_text(
                 """
-                import com.example.zerogc.HashMap;
-                import com.example.zerogc.RBTree;
+                import com.example.zerogc.JLHashMap;
+                import com.example.zerogc.JLRBTree;
                 import gvm.runtime.GvmArena;
                 import gvm.runtime.ZeroGc;
                 import java.lang.management.ManagementFactory;
 
                 public class AutoMemTest {
-                    private static void insertBatch(RBTree t, long n) {
+                    private static void insertBatch(JLRBTree t, long n) {
                         for (long i = 0; i < n; i++) {
                             t.insert(i * 17 + 3, i * 5);
                         }
                     }
 
-                    private static long queryHelper(RBTree t, long key) {
+                    private static long queryHelper(JLRBTree t, long key) {
                         return t.lookup(key);
                     }
 
                     @ZeroGc
                     static long localSumWithHelpers(long n) {
-                        RBTree t = RBTree.create();
+                        JLRBTree t = JLRBTree.create();
                         insertBatch(t, n);
                         return queryHelper(t, 10 * 17 + 3);
                     }
 
                     @ZeroGc
                     static void throwingLocal() {
-                        RBTree t = RBTree.create();
+                        JLRBTree t = JLRBTree.create();
                         t.insert(1, 99);
                         if (t.lookup(1) == 99) {
                             throw new IllegalStateException("boom");
@@ -824,7 +824,7 @@ class TestGVM(unittest.TestCase):
                     static long loopRecreateAndChurn() {
                         long acc = 0;
                         for (int iter = 0; iter < 500; iter++) {
-                            HashMap m = HashMap.create();
+                            JLHashMap m = JLHashMap.create();
                             m.put(iter, iter, iter * 2L);
                             acc += m.getSum(iter);
                         }
@@ -833,8 +833,8 @@ class TestGVM(unittest.TestCase):
 
                     @ZeroGc
                     static boolean churnFreeListAndBackwardShift() {
-                        // 1. RBTree free-list slot reuse: 500 insert+remove cycles keep offHeapBytes constant!
-                        RBTree t = RBTree.create();
+                        // 1. JLRBTree free-list slot reuse: 500 insert+remove cycles keep offHeapBytes constant!
+                        JLRBTree t = JLRBTree.create();
                         for (long i = 0; i < 100; i++) t.insert(i, i * 10);
                         long baseBytes = t.offHeapBytes();
                         for (long round = 0; round < 500; round++) {
@@ -844,8 +844,8 @@ class TestGVM(unittest.TestCase):
                         }
                         if (t.offHeapBytes() != baseBytes || t.size() != 100 || !t.verify()) return false;
 
-                        // 2. HashMap auto-rehash (16 -> 4096) + backward-shift deletion (zero tombstones!)
-                        HashMap m = HashMap.create();
+                        // 2. JLHashMap auto-rehash (16 -> 4096) + backward-shift deletion (zero tombstones!)
+                        JLHashMap m = JLHashMap.create();
                         for (long i = 0; i < 2000; i++) m.put(i, i, i * 2);
                         if (m.size() != 2000 || m.capacity() < 2048) return false;
                         long mapBaseBytes = m.offHeapBytes();
@@ -858,13 +858,13 @@ class TestGVM(unittest.TestCase):
                     }
 
                     static String localToString() {
-                        RBTree t = RBTree.create();
+                        JLRBTree t = JLRBTree.create();
                         t.insert(7, 70);
                         return t.toString();
                     }
 
-                    static RBTree buildEscaping() {
-                        RBTree t = RBTree.create();
+                    static JLRBTree buildEscaping() {
+                        JLRBTree t = JLRBTree.create();
                         for (long i = 0; i < 600; i++) {
                             t.insert(i, i * 10);
                         }
@@ -899,7 +899,7 @@ class TestGVM(unittest.TestCase):
                         System.out.println("localStr=" + localToString().contains("mode=pooled"));
 
                         // 6. Escaping Arena.ofAuto() cross-thread handoff + auto-growth from 16 KiB
-                        RBTree esc = buildEscaping();
+                        JLRBTree esc = buildEscaping();
                         long[] crossThreadVal = new long[1];
                         Thread worker = new Thread(() -> {
                             crossThreadVal[0] = esc.lookup(555);
@@ -910,11 +910,11 @@ class TestGVM(unittest.TestCase):
 
                         // 7. Explicit small GvmArena.open(4096) auto-grows transparently
                         try (GvmArena tiny = GvmArena.open(4096)) {
-                            long h = RBTree.create(tiny);
+                            long h = JLRBTree.create(tiny);
                             for (long i = 0; i < 1000; i++) {
-                                RBTree.insert(tiny, h, i, i * 2);
+                                JLRBTree.insert(tiny, h, i, i * 2);
                             }
-                            System.out.println("autoGrow=" + RBTree.lookup(tiny, h, 999) + " cap=" + (tiny.capacityBytes() > 4096));
+                            System.out.println("autoGrow=" + JLRBTree.lookup(tiny, h, 999) + " cap=" + (tiny.capacityBytes() > 4096));
                         }
                     }
                 }
@@ -933,11 +933,11 @@ class TestGVM(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("AutoMemTest.localSumWithHelpers: local RBTree -> scalar-replaced + pooled zero-GC arena (0 B heap) [@ZeroGc verified]", opt.stdout)
+            self.assertIn("AutoMemTest.localSumWithHelpers: local JLRBTree -> scalar-replaced + pooled zero-GC arena (0 B heap) [@ZeroGc verified]", opt.stdout)
             self.assertIn("AutoMemTest.insertBatch$gvm: synthesized inter-procedural borrow-safe overload", opt.stdout)
             self.assertIn("AutoMemTest.queryHelper$gvm: synthesized inter-procedural borrow-safe overload", opt.stdout)
-            self.assertIn("AutoMemTest.localToString: local RBTree -> scalar-replaced + pooled zero-GC arena (0 B heap)", opt.stdout)
-            self.assertIn("AutoMemTest.buildEscaping: escaping RBTree (returned from method (ARETURN)) -> kept Arena.ofAuto() off-heap", opt.stdout)
+            self.assertIn("AutoMemTest.localToString: local JLRBTree -> scalar-replaced + pooled zero-GC arena (0 B heap)", opt.stdout)
+            self.assertIn("AutoMemTest.buildEscaping: escaping JLRBTree (returned from method (ARETURN)) -> kept Arena.ofAuto() off-heap", opt.stdout)
 
             run = subprocess.run(
                 ["java", "-cp", tmp, "AutoMemTest"],
@@ -964,13 +964,13 @@ class TestGVM(unittest.TestCase):
             bad_src = bad_dir / "BadZeroGc.java"
             bad_src.write_text(
                 """
-                import com.example.zerogc.RBTree;
+                import com.example.zerogc.JLRBTree;
                 import gvm.runtime.ZeroGc;
 
                 public class BadZeroGc {
                     @ZeroGc
-                    public static RBTree badReturn() {
-                        RBTree t = RBTree.create();
+                    public static JLRBTree badReturn() {
+                        JLRBTree t = JLRBTree.create();
                         t.insert(1, 2);
                         return t;
                     }

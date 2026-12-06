@@ -74,6 +74,7 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 | `0x37` | `VEC_PUSH_I64` | `arg0: r` | `[ i64 -> ]` | Bump-append `i64` to open vec on `r`, update `len` |
 | `0x61` | `VEC_PUSH_F64` | `arg0: r` | `[ f64 -> ]` | Bump-append `f64` to open vec on `r`, update `len` |
 | `0x38` | `VEC_PUSH_STRUCT` | `arg0: r`, `arg1: sidx` | `[ ref<_, S> -> ]` | Copy struct bytes inline to tip of `r`, update `len` |
+| `0x67` | `VEC_EMPLACE_STRUCT` | `arg0: r`, `arg1: sidx` | `[ -> ref<r, S> ]` | Reserve uninitialized struct slot directly at tip of `r`, update `len`, and return inline element ref for in-place initialization (zero copy) |
 | `0x39` | `VEC_CLOSE` | `arg0: r` | `[ -> ]` | Seal active open vec on `r` |
 | `0x3A` | `VEC_LEN` | — | `[ vec_ref -> i64 ]` | Read `u64` length header |
 | `0x3B` | `VEC_GET_I64` | — | `[ vec_ref, idx -> i64 ]` | Bounds-checked `i64` element load |

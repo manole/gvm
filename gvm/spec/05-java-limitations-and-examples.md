@@ -16,8 +16,8 @@ Because all dynamic state lives on off-heap Data Stacks managed by `MARK` / `RES
 | **Appending to non-owning lists** | An `ArrayList` grows contiguously by bumping the active tip of its Data Stack; mutating an arbitrary read-only parameter list could corrupt allocations above it. | Return a new `ArrayList` on caller's `r_out`, or pass explicit ownership via `GvmArena` (which validates tip exclusivity via `VEC_RESUME_*`). |
 | **Bounded concurrent growing containers** | Each simultaneously growing `ArrayList` needs its own stack tip. | Up to **32 transient scratch stacks** (`S0..S31`) + **220 confined/pooled `GvmArena`s** (`S32..S251`) per thread, plus **unlimited escaping `Arena.ofAuto()` instances** via ephemeral `S252` binding. |
 | **Open polymorphism, `Object` boxing & reflection** | Without a heap or runtime object headers, the VM cannot box arbitrary dynamically loaded subclasses. | Use closed `sealed interface ... permits ...` hierarchies (inline tagged unions) and compile-time monomorphized generics (`Box<T>`, `MapSlot<K, V>`). |
-| **No OS `free()` per element** | Arenas bump-allocate contiguously and wipe in $O(1)$ on `RESET`/`close()`. | `RBTree.remove(k)` recycles freed node slots via an inline `freeHead` free-list (constant off-heap bytes under insert/remove churn); `HashMap.remove(k)` uses Knuth backward-shift deletion with **zero tombstones** and immediate slot reuse. |
-| **Dynamic resizing of open-addressed `HashMap`** | Built-in `HashMap<Long, Long>` is fixed-size, while generic `HashMap.jless` is self-resizing. | `HashMap.create()` starts at 16 slots and automatically **rehashes 2× at 70% load** using a slot-0 header (no upfront capacity guessing). |
+| **No OS `free()` per element** | Arenas bump-allocate contiguously and wipe in $O(1)$ on `RESET`/`close()`. | `JLRBTree.remove(k)` recycles freed node slots via an inline `freeHead` free-list (constant off-heap bytes under insert/remove churn); `JLHashMap.remove(k)` uses Knuth backward-shift deletion with **zero tombstones** and immediate slot reuse. |
+| **Dynamic resizing of open-addressed `HashMap`** | Built-in `HashMap<Long, Long>` is fixed-size, while generic `JLHashMap.jless` is self-resizing. | `JLHashMap.create()` starts at 16 slots and automatically **rehashes 2× at 70% load** using a slot-0 header (no upfront capacity guessing). |
 | **Thread confinement on explicit arenas** | Explicit `GvmArena.open()` and pooled arenas use `Arena.ofConfined()` per thread for zero synchronization overhead. | Escaping `GvmManaged` collections use `Arena.ofAuto()`, which supports **cross-thread handoff** safely (with normal Java synchronization for concurrent mutation); structured concurrency inside `.jless` is on the roadmap. |
 
 ---
@@ -38,12 +38,12 @@ In addition to the architectural constraints above, the current v0.2 pure-Java c
 
 ### Creating Many Instances
 * **Millions of sequential instances (loops / per-request work):** Ideal case — every scope exit or `arena.reset()` wipes memory in $O(1)$, keeping peak memory equal to a single instance with `0 B` JVM heap allocation.
-* **Many simultaneously live instances:** Thousands of value structs or closed containers can coexist on a Data Stack; off-heap `GvmArena`s start small (`16 KiB` auto / `64 KiB` pooled & explicit default) and **auto-grow 2×** transparently on overflow. Escaping `GvmManaged` collections (`Arena.ofAuto()`) have **no per-thread slot cap** (tested with 300+ simultaneously live `HashMap` instances).
+* **Many simultaneously live instances:** Thousands of value structs or closed containers can coexist on a Data Stack; off-heap `GvmArena`s start small (`16 KiB` auto / `64 KiB` pooled & explicit default) and **auto-grow 2×** transparently on overflow. Escaping `GvmManaged` collections (`Arena.ofAuto()`) have **no per-thread slot cap** (tested with 300+ simultaneously live `JLHashMap` instances).
 * **Many simultaneously *growing* lists:** Up to **32 concurrent growing lists** on scratch stacks plus up to **220 confined/pooled `GvmArena`s** per thread (and unlimited escaping `Arena.ofAuto()` instances).
 * **Many distinct generic type instantiations:** Monomorphization emits one specialized layout/method set per concrete type combination (~1–3 KB each, similar to Rust/C++).
 
 ### Shipping `.jless` Libraries in JARs
-* **Concrete compiled `.jless` classes (`RBTree.class`, `FastStats.class`):** Standard JVM bytecode (`0xCAFEBABE`). Bundle them with `GvmRuntime.class`, `GvmArena.class`, and `GvmManaged.class` in any JAR and call them from regular OpenJDK 22+/25 apps with **no `JlessCompiler` required** (they work out-of-the-box via `Arena.ofAuto()`, and running `GvmScopeOptimizer` in the consumer build upgrades non-escaping locals to `0 B`-heap pooled arenas).
+* **Concrete compiled `.jless` classes (`JLRBTree.class`, `FastStats.class`):** Standard JVM bytecode (`0xCAFEBABE`). Bundle them with `GvmRuntime.class`, `GvmArena.class`, and `GvmManaged.class` in any JAR and call them from regular OpenJDK 22+/25 apps with **no `JlessCompiler` required** (they work out-of-the-box via `Arena.ofAuto()`, and running `GvmScopeOptimizer` in the consumer build upgrades non-escaping locals to `0 B`-heap pooled arenas).
 * **Reusable *generic* `.jless` templates (`ListNode<T>`, `MapSlot<K, V>`) for downstream `.jless` callers:** Because `.jless` uses compile-time monomorphization (not type erasure), downstream `.jless` modules need the `.jless` template sources (like C++ headers or Rust crates) so `JlessCompiler` can specialize them for downstream value types at build time.
 
 ---
@@ -63,7 +63,7 @@ static class BadHolder {
 }
 ```
 
-**Valid (Zero-GC)** — monomorphized generic `ListNode<T>` arena (`ListNode<Point>` = 24 flat bytes inline, from [`samples/mixed-java-jless/.../LinkedList.jless`](../../samples/mixed-java-jless/src/main/jless/com/example/zerogc/LinkedList.jless)):
+**Valid (Zero-GC)** — monomorphized generic `ListNode<T>` arena (`ListNode<Point>` = 24 flat bytes inline, from [`samples/mixed-java-jless/.../JLLinkedList.jless`](../../samples/mixed-java-jless/src/main/jless/com/example/zerogc/JLLinkedList.jless)):
 ```java
 static class Point {
     long x;
@@ -118,7 +118,7 @@ for (long i = 0; i < 1000; i++) {
 
 ### 4.3 Long-Lived Stateful Containers Across Regular Java Calls (`GvmArena`)
 
-In `.jless` ([`RBTree.jless`](../../samples/mixed-java-jless/src/main/jless/com/example/zerogc/RBTree.jless)) — slot `0` holds `(root, size, freeHead)`:
+In `.jless` ([`JLRBTree.jless`](../../samples/mixed-java-jless/src/main/jless/com/example/zerogc/JLRBTree.jless)) — slot `0` holds `(root, size, freeHead)`:
 ```java
 public static ArrayList<RBNode> create(GvmArena arena) {
     ArrayList<RBNode> nodes = new ArrayList<>(arena);
@@ -135,13 +135,13 @@ Called directly from regular GC Java ([`App.java`](../../samples/mixed-java-jles
 ```java
 @ZeroGc
 static long compute(long n) {
-    RBTree tree = RBTree.create();   // Local: GvmScopeOptimizer injects pooled zero-GC arena (0 B heap)
-    populateTree(tree, n);           // Inter-procedural borrow-safe helper (`populateTree$gvm`) -> 0 B heap!
-    tree.remove(keyToDelete);        // CLRS RB-delete + free-list slot reuse
+    JLRBTree tree = JLRBTree.create(); // Local: GvmScopeOptimizer injects pooled zero-GC arena (0 B heap)
+    populateTree(tree, n);             // Inter-procedural borrow-safe helper (`populateTree$gvm`) -> 0 B heap!
+    tree.remove(keyToDelete);          // CLRS RB-delete + free-list slot reuse
     return tree.lookup(queryKey);
 }
 ```
-Power users who want explicit deterministic control over a shared multi-structure arena can still use `try (GvmArena arena = GvmArena.open()) { long h = RBTree.create(arena); ... }`.
+Power users who want explicit deterministic control over a shared multi-structure arena can still use `try (GvmArena arena = GvmArena.open()) { long h = JLRBTree.create(arena); ... }`.
 
 ---
 
