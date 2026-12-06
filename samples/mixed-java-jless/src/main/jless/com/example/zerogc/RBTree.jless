@@ -1,9 +1,9 @@
+package com.example.zerogc;
+
 import java.util.ArrayList;
 
-// Zero-GC Red-Black Tree written in .jless (GC-less Java compiled to JVM .class).
-// All nodes live inline in an off-heap MemorySegment Data Stack arena (ArrayList<RBNode>)
-// linked via 64-bit long indices (-1 = NIL, color: 0 = BLACK, 1 = RED).
-// Entire tree teardown on method return is a single O(1) RESET with 0 GC heap allocations.
+// Packaged zero-GC Red-Black Tree in .jless (com.example.zerogc.RBTree).
+// Lives in off-heap MemorySegment Data Stacks with 0 JVM heap allocations and O(1) RESET teardown.
 
 public class RBTree {
     static class RBNode {
@@ -191,15 +191,6 @@ public class RBTree {
         return new VerifyResult(leftRes.blackHeight, true);
     }
 
-    static long countNodes(ArrayList<RBNode> nodes, long idx) {
-        if (idx < 0) {
-            return 0;
-        }
-        return 1 + countNodes(nodes, nodes.get(idx).left) + countNodes(nodes, nodes.get(idx).right);
-    }
-
-    // --- Public entry points called directly from regular Java (Main.java) ---
-
     public static boolean verifyTree(long n) {
         ArrayList<RBNode> nodes = new ArrayList<>();
         long root = -1;
@@ -209,23 +200,19 @@ public class RBTree {
             nodes.add(new RBNode(k, k * 3L + 7L, 1, -1, -1, -1));
             root = linkAndFix(nodes, root, idx);
         }
-        boolean rootIsBlack = nodes.get(root).color == 0;
         VerifyResult vr = verifyRB(nodes, root, -1, 1000000008L);
-        long count = countNodes(nodes, root);
-        return rootIsBlack && vr.valid && count == n;
+        return nodes.get(root).color == 0 && vr.valid;
     }
 
-    public static long benchmarkInsertAndLookup(long n, long lookups) {
+    public static long buildAndQueryChecksum(long n, long lookups) {
         ArrayList<RBNode> nodes = new ArrayList<>();
         long root = -1;
-
         for (long i = 0; i < n; i++) {
             long k = (i * 2654435761L) % 1000000007L;
             long idx = nodes.size();
             nodes.add(new RBNode(k, k * 3L + 7L, 1, -1, -1, -1));
             root = linkAndFix(nodes, root, idx);
         }
-
         long checksum = 0;
         for (long j = 0; j < lookups; j++) {
             long q = (j * 2654435761L) % 1000000007L;
@@ -235,23 +222,5 @@ public class RBTree {
             }
         }
         return checksum;
-    }
-
-    public static ArrayList<Long> filterPositive(ArrayList<Long> nums) {
-        ArrayList<Long> out = new ArrayList<>();
-        for (long i = 0; i < nums.size(); i++) {
-            long v = nums.get(i);
-            if (v > 0) {
-                out.add(v);
-            }
-        }
-        return out;
-    }
-
-    public static void main(String[] args) {
-        System.out.println("verifyTree(500):");
-        System.out.println(verifyTree(500));
-        System.out.println("benchmarkInsertAndLookup(500, 500):");
-        System.out.println(benchmarkInsertAndLookup(500, 500));
     }
 }

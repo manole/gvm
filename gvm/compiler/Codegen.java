@@ -45,7 +45,7 @@ public final class Codegen {
     ) {}
 
     public static Module compile(String src) {
-        return new Codegen().compileProgram(Parser.parse(src));
+        return new Codegen().compileProgram(Monomorphizer.monomorphize(Parser.parse(src)));
     }
 
     private int internString(String s) {
@@ -727,7 +727,21 @@ public final class Codegen {
                 }
             }
             ValueType vt = compileExpr(stmt.value(), targetR, null);
-            vt = packToUnionIfNeeded(vt, sig.returnTypes().get(0), stmt.line(), targetR, null);
+            ValueType expectedRt = sig.returnTypes().get(0);
+            vt = packToUnionIfNeeded(vt, expectedRt, stmt.line(), targetR, null);
+            // If returning a value-class reference from another region (e.g. a field or arena element),
+            // copy its inline bytes directly into caller-owned r_out so it never dangles after RESET.
+            if (vt.isRefStruct() && expectedRt.isRefStruct()
+                    && vt.structIdx() == expectedRt.structIdx()
+                    && sig.outRegion() >= 0 && vt.region() != sig.outRegion()) {
+                int srcTmp = allocLocal(vt);
+                emit(Op.STORE_LOCAL, srcTmp);
+                emit(Op.ALLOC_STRUCT, sig.outRegion(), vt.structIdx());
+                emit(Op.DUP);
+                emit(Op.LOAD_LOCAL, srcTmp);
+                emit(Op.COPY_STRUCT, vt.structIdx());
+                vt = ValueType.refStruct(sig.outRegion(), vt.structIdx());
+            }
             if (vt.isRef() && vt.region() >= 0 && regionMarkDepth[vt.region()] > 0) {
                 throw new CompileException("Line " + stmt.line() + ": cannot return dangling reference from marked region");
             }
@@ -1197,7 +1211,7 @@ public final class Codegen {
 
         private ValueType compileCall(CallExpr expr, int targetR, Set<Integer> avoid) {
             if (item.isInstance() && methods.containsKey(item.ownerClass() + "#" + expr.callee())) {
-                return compileMethodCall(new MethodCallExpr(new ThisExpr(expr.line()), expr.callee(), expr.args(), expr.line()), targetR, avoid);
+                return compileMethodCall(new MethodCallExpr(new ThisExpr(expr.line()), expr.callee(), List.of(), expr.args(), expr.line()), targetR, avoid);
             }
             String mangled = staticMethods.get(item.ownerClass() + "#" + expr.callee());
             if (mangled == null) mangled = unqualifiedFuncs.get(expr.callee());

@@ -1,0 +1,74 @@
+package com.example.zerogc;
+
+import java.util.ArrayList;
+
+// User-defined zero-GC generic ArrayList utilities, Box<T>, Pair<A, B>, and generic methods.
+// All generic classes and methods are monomorphized at compile time into flat inline layouts.
+
+public class GenericArrayList {
+    static class Point {
+        long x;
+        long y;
+
+        Point(long x, long y) {
+            this.x = x;
+            this.y = y;
+        }
+    }
+
+    static class Box<T> {
+        T value;
+
+        Box(T value) {
+            this.value = value;
+        }
+
+        T get() {
+            return value;
+        }
+    }
+
+    record Pair<A, B>(A first, B second) {}
+
+    // Generic static method returning caller-owned ArrayList<T> on r_out
+    static <T> ArrayList<T> reverse(ArrayList<T> src) {
+        ArrayList<T> out = new ArrayList<>();
+        for (long i = src.size() - 1; i >= 0; i--) {
+            out.add(src.get(i));
+        }
+        return out;
+    }
+
+    // Generic static method wrapping the first element into a monomorphized Box<T>
+    static <T> Box<T> wrapFirst(ArrayList<T> src) {
+        return new Box<T>(src.get(0));
+    }
+
+    public static long testGenericPrimitives() {
+        ArrayList<Long> xs = new ArrayList<>();
+        xs.add(10);
+        xs.add(20);
+        xs.add(30);
+        ArrayList<Long> rev = reverse(xs);
+        Box<Long> b = wrapFirst(rev);
+        Pair<Long, Long> p = new Pair<Long, Long>(b.get(), rev.get(2));
+        return p.first() * 100 + p.second(); // 30 * 100 + 10 = 3010
+    }
+
+    public static long benchmarkPointArray(long n) {
+        ArrayList<Point> items = new ArrayList<>();
+        for (long i = 0; i < n; i++) {
+            items.add(new Point(i, i * 2 + 3));
+        }
+        ArrayList<Point> rev = reverse(items);
+        long checksum = 0;
+        for (long i = 0; i < rev.size(); i++) {
+            Point p = rev.get(i);
+            p.x += (i % 5);
+            checksum += p.x + p.y;
+        }
+        Box<Point> firstBox = wrapFirst(rev);
+        checksum += firstBox.get().x;
+        return checksum;
+    }
+}

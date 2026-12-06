@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
 *.gvm
-jvm_app/build/
+samples/*/build/
+samples/*/target/
+samples/*/.gradle/
+
 

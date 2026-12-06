@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.example</groupId>
+    <artifactId>mixed-java-jless</artifactId>
+    <version>0.2.0</version>
+
+    <properties>
+        <maven.compiler.release>25</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <gvm.repo.root>${project.basedir}/../..</gvm.repo.root>
+    </properties>
+
+    <build>
+        <plugins>
+            <!-- Compile GvmRuntime + JlessCompiler and compile src/main/jless -> target/classes before javac -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>compile-jless</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>bash</executable>
+                            <arguments>
+                                <argument>-c</argument>
+                                <argument>
+                                    mkdir -p target/jless-compiler target/classes target/generated-stubs &amp;&amp;
+                                    java -m jdk.compiler/com.sun.tools.javac.Main -d target/jless-compiler
+                                        ${gvm.repo.root}/gvm/runtime/GvmRuntime.java
+                                        ${gvm.repo.root}/gvm/compiler/*.java &amp;&amp;
+                                    mkdir -p target/classes/gvm/runtime &amp;&amp;
+                                    cp target/jless-compiler/gvm/runtime/GvmRuntime.class target/classes/gvm/runtime/ &amp;&amp;
+                                    java -cp target/jless-compiler gvm.compiler.JlessCompiler
+                                        src/main/jless -d target/classes --emit-stubs target/generated-stubs
+                                </argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>

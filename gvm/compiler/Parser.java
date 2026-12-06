@@ -140,8 +140,8 @@ public final class Parser {
     public record ParamAst(String name, TypeAst typ) {}
     public record FieldDeclAst(String name, TypeAst typ, int line) {}
     public record ConstructorDecl(String className, List<ParamAst> params, List<Stmt> body, int line) {}
-    public record MethodDecl(String name, String ownerClass, boolean isStatic, List<ParamAst> params, TypeAst retType, List<Stmt> body, int line) {}
-    public record ClassDecl(String name, boolean isRecord, List<String> implementsList, List<FieldDeclAst> fields, List<ConstructorDecl> constructors, List<MethodDecl> methods, int line) {}
+    public record MethodDecl(String name, String ownerClass, boolean isStatic, List<String> typeParams, List<ParamAst> params, TypeAst retType, List<Stmt> body, int line) {}
+    public record ClassDecl(String name, boolean isRecord, List<String> typeParams, List<String> implementsList, List<FieldDeclAst> fields, List<ConstructorDecl> constructors, List<MethodDecl> methods, int line) {}
     public record InterfaceMethodAst(String name, List<ParamAst> params, TypeAst retType) {}
     public record InterfaceDecl(String name, boolean isSealed, List<String> permits, List<InterfaceMethodAst> methods, int line) {}
     public record Program(List<ClassDecl> classes, List<InterfaceDecl> interfaces) {}
@@ -172,8 +172,8 @@ public final class Parser {
     public record UnaryExpr(String op, Expr operand, int line) implements Expr {}
     public record CastExpr(String targetType, Expr operand, int line) implements Expr {}
     public record BinaryExpr(String op, Expr left, Expr right, int line) implements Expr {}
-    public record CallExpr(String callee, List<Expr> args, int line) implements Expr {}
-    public record MethodCallExpr(Expr target, String method, List<Expr> args, int line) implements Expr {}
+    public record CallExpr(String callee, List<TypeAst> typeArgs, List<Expr> args, int line) implements Expr {}
+    public record MethodCallExpr(Expr target, String method, List<TypeAst> typeArgs, List<Expr> args, int line) implements Expr {}
     public record FieldExpr(Expr target, String field, int line) implements Expr {}
     public record NewExpr(TypeAst typ, List<Expr> args, int line) implements Expr {}
 
@@ -328,9 +328,22 @@ public final class Parser {
         return new InterfaceDecl(name, mods.contains("sealed"), permits, methods, tok.line());
     }
 
+    private List<String> parseTypeParamDecl() {
+        List<String> tparams = new ArrayList<>();
+        if (match("<")) {
+            tparams.add(eat("IDENT").value());
+            while (match(",")) {
+                tparams.add(eat("IDENT").value());
+            }
+            eat(">");
+        }
+        return tparams;
+    }
+
     private ClassDecl parseRecordDecl() {
         Token tok = eat("record");
         String name = eat("IDENT").value();
+        List<String> typeParams = parseTypeParamDecl();
         List<ParamAst> params = parseParamList();
         List<FieldDeclAst> fields = new ArrayList<>();
         for (ParamAst p : params) fields.add(new FieldDeclAst(p.name(), p.typ(), tok.line()));
@@ -344,23 +357,25 @@ public final class Parser {
         while (!cur().kind().equals("}")) {
             if (match(";")) continue;
             Set<String> mods = eatModifiers();
+            List<String> mTypeParams = parseTypeParamDecl();
             TypeAst rt = parseType();
             String mname = eat("IDENT").value();
             List<ParamAst> mparams = parseParamList();
             List<Stmt> body = parseBlock();
-            methods.add(new MethodDecl(mname, name, mods.contains("static"), mparams, rt, body, tok.line()));
+            methods.add(new MethodDecl(mname, name, mods.contains("static"), mTypeParams, mparams, rt, body, tok.line()));
         }
         eat("}");
         List<Stmt> ctorBody = new ArrayList<>();
         for (FieldDeclAst f : fields) {
             ctorBody.add(new AssignStmt(new FieldExpr(new ThisExpr(tok.line()), f.name(), tok.line()), "=", new IdentExpr(f.name(), tok.line()), tok.line()));
         }
-        return new ClassDecl(name, true, impls, fields, List.of(new ConstructorDecl(name, params, ctorBody, tok.line())), methods, tok.line());
+        return new ClassDecl(name, true, typeParams, impls, fields, List.of(new ConstructorDecl(name, params, ctorBody, tok.line())), methods, tok.line());
     }
 
     private ClassDecl parseClassDecl() {
         Token tok = eat("class");
         String name = eat("IDENT").value();
+        List<String> typeParams = parseTypeParamDecl();
         List<String> impls = new ArrayList<>();
         if (match("implements")) {
             impls.add(eat("IDENT").value());
@@ -387,19 +402,20 @@ public final class Parser {
                 continue;
             }
 
+            List<String> mTypeParams = parseTypeParamDecl();
             TypeAst mtype = parseType();
             String mname = eat("IDENT").value();
             if (cur().kind().equals("(")) {
                 List<ParamAst> mparams = parseParamList();
                 List<Stmt> mbody = parseBlock();
-                methods.add(new MethodDecl(mname, name, mods.contains("static"), mparams, mtype, mbody, memberLine));
+                methods.add(new MethodDecl(mname, name, mods.contains("static"), mTypeParams, mparams, mtype, mbody, memberLine));
             } else {
                 eat(";");
                 fields.add(new FieldDeclAst(mname, mtype, memberLine));
             }
         }
         eat("}");
-        return new ClassDecl(name, false, impls, fields, ctors, methods, tok.line());
+        return new ClassDecl(name, false, typeParams, impls, fields, ctors, methods, tok.line());
     }
 
     private List<Stmt> parseBlock() {
@@ -644,9 +660,16 @@ public final class Parser {
     private Expr parsePostfix() {
         Expr expr = parsePrimary();
         while (match(".")) {
+            List<TypeAst> explicitTypeArgs = List.of();
+            if (match("<")) {
+                explicitTypeArgs = new ArrayList<>();
+                explicitTypeArgs.add(parseType());
+                while (match(",")) explicitTypeArgs.add(parseType());
+                eat(">");
+            }
             String fname = eat("IDENT").value();
             if (match("(")) {
-                expr = new MethodCallExpr(expr, fname, parseArgList(), expr.line());
+                expr = new MethodCallExpr(expr, fname, explicitTypeArgs, parseArgList(), expr.line());
             } else {
                 expr = new FieldExpr(expr, fname, expr.line());
             }
@@ -687,7 +710,7 @@ public final class Parser {
             }
             case "IDENT" -> {
                 String name = eat("IDENT").value();
-                if (match("(")) return new CallExpr(name, parseArgList(), tok.line());
+                if (match("(")) return new CallExpr(name, List.of(), parseArgList(), tok.line());
                 return new IdentExpr(name, tok.line());
             }
             default -> throw new CompileException("Line " + tok.line() + ": unexpected token '" + tok.value() + "'");

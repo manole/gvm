@@ -1,0 +1,162 @@
+package com.example.zerogc;
+
+import java.util.ArrayList;
+
+// User-defined zero-GC generic open-addressed HashMap<K, V> built on MapSlot<K, V>.
+// MapSlot<Long, Point> compiles to a flat 32-byte inline struct: [state:8][key:8][Point.x:8][Point.y:8]
+// with zero heap pointers, zero boxing, and O(1) RESET teardown.
+
+public class GenericHashMap {
+    static class Point {
+        long x;
+        long y;
+
+        Point(long x, long y) {
+            this.x = x;
+            this.y = y;
+        }
+    }
+
+    static class MapSlot<K, V> {
+        long state; // 0 = EMPTY, 1 = OCCUPIED, 2 = TOMBSTONE
+        K key;
+        V value;
+
+        MapSlot(long state, K key, V value) {
+            this.state = state;
+            this.key = key;
+            this.value = value;
+        }
+    }
+
+    static long hashSlot(long key, long cap) {
+        long h = (key * 1000003L + 97L) % cap;
+        if (h < 0) {
+            h = -h;
+        }
+        return h;
+    }
+
+    // Generic static put/remove/count methods working for ANY value type V (Long, Double, Point, ...)
+    static <V> void putEntry(ArrayList<MapSlot<Long, V>> table, long cap, long key, V val) {
+        long idx = hashSlot(key, cap);
+        long firstTomb = -1;
+        for (long probe = 0; probe < cap; probe++) {
+            long st = table.get(idx).state;
+            if (st == 0) {
+                long target = idx;
+                if (firstTomb >= 0) {
+                    target = firstTomb;
+                }
+                table.get(target).state = 1;
+                table.get(target).key = key;
+                table.get(target).value = val;
+                return;
+            }
+            if (st == 1 && table.get(idx).key == key) {
+                table.get(idx).value = val;
+                return;
+            }
+            if (st == 2 && firstTomb < 0) {
+                firstTomb = idx;
+            }
+            idx = idx + 1;
+            if (idx >= cap) {
+                idx = 0;
+            }
+        }
+        if (firstTomb >= 0) {
+            table.get(firstTomb).state = 1;
+            table.get(firstTomb).key = key;
+            table.get(firstTomb).value = val;
+        }
+    }
+
+    static <V> long findSlot(ArrayList<MapSlot<Long, V>> table, long cap, long key) {
+        long idx = hashSlot(key, cap);
+        for (long probe = 0; probe < cap; probe++) {
+            long st = table.get(idx).state;
+            if (st == 0) {
+                return -1;
+            }
+            if (st == 1 && table.get(idx).key == key) {
+                return idx;
+            }
+            idx = idx + 1;
+            if (idx >= cap) {
+                idx = 0;
+            }
+        }
+        return -1;
+    }
+
+    static <V> void removeEntry(ArrayList<MapSlot<Long, V>> table, long cap, long key) {
+        long slot = findSlot(table, cap, key);
+        if (slot >= 0) {
+            table.get(slot).state = 2;
+        }
+    }
+
+    static <V> long countOccupied(ArrayList<MapSlot<Long, V>> table) {
+        long count = 0;
+        for (long i = 0; i < table.size(); i++) {
+            if (table.get(i).state == 1) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public static long testGenericLongMap() {
+        long cap = 32;
+        ArrayList<MapSlot<Long, Long>> table = new ArrayList<>();
+        for (long i = 0; i < cap; i++) {
+            table.add(new MapSlot<>(0, 0, 0));
+        }
+        putEntry(table, cap, 10, 100);
+        putEntry(table, cap, 20, 200);
+        putEntry(table, cap, 20, 250);
+        removeEntry(table, cap, 10);
+        long s20 = findSlot(table, cap, 20);
+        return table.get(s20).value * 10 + countOccupied(table); // 250 * 10 + 1 = 2501
+    }
+
+    public static long benchmarkPointHashMap(long n, long lookups) {
+        long cap = n * 2 + 17;
+        ArrayList<MapSlot<Long, Point>> table = new ArrayList<>();
+        for (long i = 0; i < cap; i++) {
+            table.add(new MapSlot<>(0, 0, new Point(0, 0)));
+        }
+
+        // Insert N Point entries
+        for (long i = 0; i < n; i++) {
+            long k = (i * 2654435761L) % 1000000007L;
+            putEntry(table, cap, k, new Point(k, k * 2 + 1));
+        }
+
+        // Update even entries in place
+        for (long i = 0; i < n; i += 2) {
+            long k = (i * 2654435761L) % 1000000007L;
+            putEntry(table, cap, k, new Point(k + 1, k * 3 + 5));
+        }
+
+        // Remove every 10th entry
+        for (long i = 0; i < n; i += 10) {
+            long k = (i * 2654435761L) % 1000000007L;
+            removeEntry(table, cap, k);
+        }
+
+        // Query lookups
+        long checksum = 0;
+        for (long j = 0; j < lookups; j++) {
+            long q = (j * 2654435761L) % 1000000007L;
+            long slot = findSlot(table, cap, q);
+            if (slot >= 0) {
+                Point p = table.get(slot).value;
+                checksum += p.x + p.y;
+            }
+        }
+
+        return checksum + countOccupied(table);
+    }
+}

@@ -1,0 +1,82 @@
+package com.example.zerogc;
+
+import java.util.ArrayList;
+
+// User-defined zero-GC generic LinkedList backed by a contiguous ArrayList<ListNode<T>> arena.
+// ListNode<Point> is monomorphized into a 24-byte inline struct (Point@0: 16B, next@16: 8B).
+
+public class GenericLinkedList {
+    static class Point {
+        long x;
+        long y;
+
+        Point(long x, long y) {
+            this.x = x;
+            this.y = y;
+        }
+    }
+
+    static class ListNode<T> {
+        T value;
+        long next;
+
+        ListNode(T value, long next) {
+            this.value = value;
+            this.next = next;
+        }
+    }
+
+    // Generic static methods over any ListNode<T> arena
+    static <T> long listLength(ArrayList<ListNode<T>> arena, long head) {
+        long count = 0;
+        long cur = head;
+        while (cur >= 0) {
+            count++;
+            cur = arena.get(cur).next;
+        }
+        return count;
+    }
+
+    static <T> T headValue(ArrayList<ListNode<T>> arena, long head) {
+        return arena.get(head).value;
+    }
+
+    public static long testGenericLongList(long n) {
+        ArrayList<ListNode<Long>> arena = new ArrayList<>();
+        long head = -1;
+        for (long i = 0; i < n; i++) {
+            long idx = arena.size();
+            arena.add(new ListNode<>(i * 10, head));
+            head = idx;
+        }
+        long len = listLength(arena, head);
+        long top = headValue(arena, head);
+        return len * 1000 + top;
+    }
+
+    public static long benchmarkPointLinkedList(long n) {
+        ArrayList<ListNode<Point>> arena = new ArrayList<>();
+        long head = -1;
+        for (long i = 0; i < n; i++) {
+            long idx = arena.size();
+            arena.add(new ListNode<>(new Point(i, i * 3 + 1), head));
+            head = idx;
+        }
+
+        long checksum = 0;
+        long step = 0;
+        long cur = head;
+        while (cur >= 0) {
+            if (step % 4 == 0) {
+                arena.get(cur).value.x += 7;
+            }
+            checksum += arena.get(cur).value.x + arena.get(cur).value.y;
+            cur = arena.get(cur).next;
+            step++;
+        }
+
+        Point first = headValue(arena, head);
+        checksum += first.x + listLength(arena, head);
+        return checksum;
+    }
+}

@@ -1,0 +1,78 @@
+package com.example.zerogc;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+
+// Zero-GC computation & aggregation kernel in .jless.
+// Callable directly from regular Java as com.example.zerogc.FastStats.
+
+sealed interface Rule permits MultiplierRule, OffsetRule {
+    long apply(long x);
+}
+
+final class MultiplierRule implements Rule {
+    long factor;
+
+    MultiplierRule(long factor) {
+        this.factor = factor;
+    }
+
+    public long apply(long x) {
+        return x * factor;
+    }
+}
+
+final class OffsetRule implements Rule {
+    long delta;
+
+    OffsetRule(long delta) {
+        this.delta = delta;
+    }
+
+    public long apply(long x) {
+        return x + delta;
+    }
+}
+
+public class FastStats {
+    static long runRule(Rule r, long x) {
+        return r.apply(x);
+    }
+
+    public static ArrayList<Long> filterPositive(ArrayList<Long> values) {
+        ArrayList<Long> out = new ArrayList<>();
+        for (long i = 0; i < values.size(); i++) {
+            long v = values.get(i);
+            if (v > 0) {
+                out.add(v);
+            }
+        }
+        return out;
+    }
+
+    public static long countDistinct(ArrayList<Long> values) {
+        HashMap<Long, Long> seen = new HashMap<>(64);
+        for (long i = 0; i < values.size(); i++) {
+            seen.put(values.get(i), 1);
+        }
+        return seen.size();
+    }
+
+    public static long scoreBatch(long n, long factor, long offset) {
+        MultiplierRule mult = new MultiplierRule(factor);
+        OffsetRule add = new OffsetRule(offset);
+        long total = 0;
+        for (long i = 1; i <= n; i++) {
+            if (i % 2 == 0) {
+                total += runRule(mult, i);
+            } else {
+                total += runRule(add, i);
+            }
+        }
+        return total;
+    }
+
+    public static String formatBanner(String appName) {
+        return "[Zero-GC .jless] " + appName + " ready!";
+    }
+}

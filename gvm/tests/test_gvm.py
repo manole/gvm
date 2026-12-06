@@ -576,22 +576,25 @@ class TestGVM(unittest.TestCase):
             self.skipTest("java runtime not installed")
 
         root = Path(__file__).resolve().parent.parent.parent
-        jless_src = (root / "jvm_app" / "RBTree.jless").read_text(encoding="utf-8")
+        jless_src = (
+            root / "samples" / "mixed-java-jless" / "src" / "main" / "jless"
+            / "com" / "example" / "zerogc" / "RBTree.jless"
+        ).read_text(encoding="utf-8")
         mod = compile_java(jless_src)
-        cls_bytes = compile_module_to_class(mod, "RBTree")
+        cls_bytes = compile_module_to_class(mod, "com/example/zerogc/RBTree")
         self.assertEqual(cls_bytes[:4], b"\xca\xfe\xba\xbe")
 
         with tempfile.TemporaryDirectory() as tmp:
-            emit_class_file(mod, "RBTree", tmp)
+            emit_class_file(mod, "com/example/zerogc/RBTree", tmp)
             # Compile GvmRuntime + a tiny regular Java caller
             caller_src = Path(tmp) / "Caller.java"
             caller_src.write_text(
                 """
-                import java.util.Arrays;
+                import com.example.zerogc.RBTree;
                 public class Caller {
                     public static void main(String[] args) {
                         System.out.println(RBTree.verifyTree(200));
-                        System.out.println(Arrays.toString(RBTree.filterPositive(new long[]{-3, 5, 0, 9})));
+                        System.out.println(RBTree.buildAndQueryChecksum(200, 200) > 0);
                     }
                 }
                 """,
@@ -614,7 +617,7 @@ class TestGVM(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(proc.stdout.strip().splitlines(), ["true", "[5, 9]"])
+            self.assertEqual(proc.stdout.strip().splitlines(), ["true", "true"])
 
     def test_pure_java_jless_compiler_builds_and_runs_on_hotspot(self) -> None:
         import shutil
@@ -630,6 +633,7 @@ class TestGVM(unittest.TestCase):
             str(root / "gvm" / "compiler" / "Bytecode.java"),
             str(root / "gvm" / "compiler" / "Verifier.java"),
             str(root / "gvm" / "compiler" / "Parser.java"),
+            str(root / "gvm" / "compiler" / "Monomorphizer.java"),
             str(root / "gvm" / "compiler" / "Codegen.java"),
             str(root / "gvm" / "compiler" / "JvmClassEmitter.java"),
             str(root / "gvm" / "compiler" / "JlessCompiler.java"),
@@ -644,19 +648,23 @@ class TestGVM(unittest.TestCase):
                 text=True,
             )
 
-            # 2. Compile RBTree.jless using the pure-Java JlessCompiler
+            # 2. Compile samples/mixed-java-jless/src/main/jless using the pure-Java JlessCompiler
+            jless_dir = root / "samples" / "mixed-java-jless" / "src" / "main" / "jless"
             subprocess.run(
-                ["java", "-cp", tmp, "gvm.compiler.JlessCompiler", str(root / "jvm_app" / "RBTree.jless"), "-d", tmp],
+                ["java", "-cp", tmp, "gvm.compiler.JlessCompiler", str(jless_dir), "-d", tmp],
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual((Path(tmp) / "RBTree.class").read_bytes()[:4], b"\xca\xfe\xba\xbe")
+            rbtree_cls = Path(tmp) / "com" / "example" / "zerogc" / "RBTree.class"
+            self.assertEqual(rbtree_cls.read_bytes()[:4], b"\xca\xfe\xba\xbe")
 
-            # 3. Compile a regular Java caller & verify RBTree.class + static escape rejection
+            # 3. Compile a regular Java caller & verify packaged .jless classes + static escape rejection
             caller_src = Path(tmp) / "JavaCompilerCheck.java"
             caller_src.write_text(
                 """
+                import com.example.zerogc.FastStats;
+                import com.example.zerogc.RBTree;
                 import gvm.compiler.Bytecode;
                 import gvm.compiler.Codegen;
                 import java.util.Arrays;
@@ -664,7 +672,7 @@ class TestGVM(unittest.TestCase):
                 public class JavaCompilerCheck {
                     public static void main(String[] args) {
                         System.out.println(RBTree.verifyTree(300));
-                        System.out.println(Arrays.toString(RBTree.filterPositive(new long[]{-1, 7, -4, 12})));
+                        System.out.println(Arrays.toString(FastStats.filterPositive(new long[]{-1, 7, -4, 12})));
                         boolean rejectedEscape = false;
                         try {
                             Codegen.compile(
@@ -694,6 +702,36 @@ class TestGVM(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(proc.stdout.strip().splitlines(), ["true", "[7, 12]", "true"])
+
+    def test_mixed_java_jless_sample_project_builds_and_runs(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("java") is None:
+            self.skipTest("java runtime not installed")
+
+        root = Path(__file__).resolve().parent.parent.parent
+        sample = root / "samples" / "mixed-java-jless"
+        try:
+            proc = subprocess.run(
+                [str(sample / "build.sh")],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("[Zero-GC .jless] Mixed Java + .jless Sample ready!", proc.stdout)
+            self.assertIn("countDistinct               : 6", proc.stdout)
+            self.assertIn("scoreBatch(100)             : 10650", proc.stdout)
+            self.assertIn("GenericArrayList<Long> test : 3010", proc.stdout)
+            self.assertIn("GenericLinkedList<Long> test: 10090", proc.stdout)
+            self.assertIn("GenericHashMap<L,L> test    : 2501", proc.stdout)
+            self.assertIn("RBTree.verifyTree(2,000)    : true", proc.stdout)
+            self.assertIn(".jless JVM Heap = 0 B", proc.stdout)
+            stub = sample / "build" / "generated-stubs" / "com" / "example" / "zerogc" / "GenericHashMap.java"
+            self.assertTrue(stub.exists())
+            self.assertIn("package com.example.zerogc;", stub.read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(sample / "build", ignore_errors=True)
 
 
 if __name__ == "__main__":
