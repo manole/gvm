@@ -1,135 +1,125 @@
-# 04 — Java-to-GVM Compiler, Region Inference & Roadmap
+# 04 — `.jless` / Java-to-GVM Compiler, Monomorphization, Region Inference & Roadmap
 
-`gvm/java_compiler.py` compiles a region-safe subset of Java into load-time-verified GVM bytecode with **zero heap fallback and zero GC**.
+GVM provides two compiler implementations targeting the verified zero-GC GVM bytecode IR:
+* **Pure-Java `.jless` → JVM `.class` compiler (`gvm/compiler/`):** `Parser.java`, `Monomorphizer.java`, `Codegen.java`, `Verifier.java`, `JvmClassEmitter.java`, `JlessCompiler.java`, and **`GvmScopeOptimizer.java`** (compiles `.jless` directly to HotSpot `.class` binaries with `GvmManaged` arena-free APIs, user-defined generics, package resolution, `--emit-stubs`, and automatic JDK 25 bytecode escape analysis & zero-GC scope injection for `.java` callers).
+* **Python reference compiler (`gvm/java_compiler.py` + `gvm/jvm_backend.py`):** Compiles `.java`/`.jless` to `.gvm` binaries (for the `mmap` Python interpreter) or `.class` files.
 
 ---
 
 ## 1. Compilation Pipeline
 
 ```text
-Java Source (.java)
+Zero-GC Java Source (.jless / .java)
    |
    v
-[1. Lexer & Recursive-Descent Parser]
-   |  Classes, records, sealed interfaces, constructors, static/instance methods,
-   |  try/finally, switch, enhanced for-each, HashMap, ArrayList, String, double, casts
+[1. Lexer & Recursive-Descent Parser (Parser.java)]
+   |  Classes, records, generic templates (<T>, <K, V>), sealed interfaces, constructors,
+   |  static/instance methods, GvmArena params, try/finally, switch, for-each, casts
    v
-[2. Inline Layout & Sealed-Interface Pass]
+[2. Compile-Time Monomorphization Pass (Monomorphizer.java)]
+   |  - Specializes generic value classes & records (e.g., ListNode<Point> -> ListNode$Point)
+   |  - Resolves diamond constructors (`new ListNode<>(...)`) and nested generics
+   |  - Specializes generic static methods with automatic type argument inference
+   v
+[3. Inline Layout & Sealed-Interface Pass (Codegen.java)]
    |  - Flattens nested value classes/records to exact byte offsets
-   |    (rejects recursive reference fields or heap collection fields)
+   |    (rejects recursive/cyclic value class fields and collection/String fields)
    |  - Resolves sealed interface permits/implements -> builds UnionDef tables
    v
-[3. Method Region Signature Pass]
-   |  - Assigns 1 region param per ref-typed parameter (including `this`: r0, r1, ...)
-   |  - Assigns 1 caller-owned output region (r_out) if method returns any ref type
-   |  - Reserves remaining Data Stacks as local scratch regions up to NUM_DATA_STACKS (8)
+[4. Method Region Signature Pass]
+   |  - If first param is `GvmArena`, binds r0 to the caller-owned arena (and binds ref params/return to r0)
+   |  - Otherwise assigns 1 region param per ref-typed parameter (including `this`) and 1 caller-owned r_out
+   |  - Dynamically sizes scratch regions (4 up to NUM_DATA_STACKS = 32) based on concurrent list count
    v
-[4. Region Inference, Multi-Stack Coloring & Codegen]
-   |  - Pre-scans returned variables -> allocates them directly on caller's r_out
-   |  - Assigns concurrently growing ArrayLists (.add) to distinct free scratch stacks
+[5. Region Inference, Multi-Stack Coloring & Codegen]
+   |  - Allocates returned variables on r_out (and auto-copies inline structs to r_out on return)
+   |  - Allocates `new ArrayList<>(arena)` on r_arena; resumes/closes tip on arena `.add()`
+   |  - Colors concurrently growing ArrayLists onto distinct scratch stacks (up to 32 per thread)
    |  - Wraps lexical scopes and loop iterations in MARK / RESET
-   |  - Rejects inner-scope escapes & invalid .add() tip aliasing with CompileError
+   |  - Rejects inner-scope escapes & non-owning .add() with CompileException
    v
-[5. Load-Time Bytecode Verification (verify_module)]
+[6. Load-Time Bytecode Verification (Verifier.verifyModule)]
    |
    v
-Verified GVM Module (.gvm)
+[7. Binary Backend: JvmClassEmitter (.class with GvmManaged API) or .gvm v2]
+   |
+   v
+[8. Post-javac Scope Optimization (GvmScopeOptimizer via JDK 25 java.lang.classfile)]
+   |  - Intra-procedural fixed-point escape analysis on regular .java callers
+   |  - Non-escaping locals -> scalar-replaced to (pooled GvmArena, long handle) + finally release (0 B heap)
+   |  - Escaping collections -> kept on Arena.ofAuto() off-heap (zero manual close())
 ```
 
 ---
 
-## 2. How Java Constructs Compile to Zero-GC GVM
+## 2. How `.jless` / Java Constructs Compile to Zero-GC GVM
 
-### 2.1 Caller-Owned Return Regions (`r_out`)
-In standard Java, returning a newly allocated `ArrayList` or value object escapes to the GC heap. In GVM, the compiler adds an implicit output region parameter `<r_out>` to the callee:
-
+### 2.1 Compile-Time Monomorphized User-Defined Generics
+Because `.jless` has no heap or `Object` boxing, generic classes and methods are specialized at compile time into concrete inline layouts ([`Monomorphizer.java`](../compiler/Monomorphizer.java)):
 ```java
-static ArrayList<Long> filterPositive(ArrayList<Long> nums) {
-    ArrayList<Long> out = new ArrayList<>();
-    for (long i = 0; i < nums.size(); i++) {
-        if (nums.get(i) > 0) {
-            out.add(nums.get(i));
-        }
-    }
-    return out;
+static class MapSlot<K, V> {
+    long state;
+    K key;
+    V value;
+}
+
+static <T> ArrayList<T> reverse(ArrayList<T> src) { ... }
+```
+* `MapSlot<Long, Point>` specializes to `MapSlot$Long$Point` (32 contiguous bytes: `state@0`, `key@8`, `value.x@16`, `value.y@24`).
+* `reverse(points)` infers `T = Point` and emits `reverse$Point`, allocating the reversed `ArrayList<Point>` directly onto caller's `r_out`.
+
+### 2.2 First-Class `GvmArena`, `GvmManaged` Instance APIs & Automatic Scope Injection
+Methods taking `GvmArena arena` as their first parameter operate directly on a caller-owned off-heap Data Stack (`S32..S251` confined/pooled, or `S252` ephemeral `Arena.ofAuto()`) that persists across calls from regular Java:
+```java
+public static ArrayList<RBNode> create(GvmArena arena) {
+    ArrayList<RBNode> nodes = new ArrayList<>(arena);
+    return nodes;
+}
+
+public static long insert(GvmArena arena, ArrayList<RBNode> nodes, long root, long key, long val) {
+    long idx = nodes.size();
+    nodes.add(new RBNode(key, val, 1, -1, -1, -1)); // VEC_RESUME_STRUCT -> VEC_PUSH_STRUCT -> VEC_CLOSE
+    return linkAndFix(nodes, root, idx);
 }
 ```
+In addition to the explicit `public static ... (GvmArena, ...)` methods, `JvmClassEmitter` automatically marks the class with `implements gvm.runtime.GvmManaged` and emits **arena-free factories** (`RBTree.create()`) and **instance methods** (`tree.insert(root, k, v)`, `tree.lookup(root, k)`, `tree.offHeapBytes()`). After `javac` compiles regular `.java` callers, [`GvmScopeOptimizer.java`](../compiler/GvmScopeOptimizer.java) automatically scalar-replaces non-escaping locals onto per-thread pooled zero-GC arenas (`0 B` heap, deterministic `finally` release) and leaves escaping instances on GC-managed `Arena.ofAuto()` off-heap slabs. The explicit bridge continues to validate `arena.enterRuntime()` (throwing `IllegalStateException` if closed) and `arena.validateRef(handle)` (throwing `IllegalArgumentException` on cross-arena mismatch).
 
-Compiles to:
-```text
-fn Demo__filterPositive<r0, r1, ...>(p0: ref<r0, vec<i64>>) -> ref<r1, vec<i64>>:
-  VEC_OPEN_I64 r1         // opens directly on caller's output stack r1
-  ...
-  VEC_PUSH_I64 r1         // bump-appends directly into caller's r1
-  ...
-  VEC_CLOSE r1
-  LOAD_LOCAL 1
-  RET                     // zero local allocations, zero copies
-```
+### 2.3 Caller-Owned Return Regions (`r_out`) & Auto-Copy Struct Returns
+* Returning a newly allocated `ArrayList` or value object allocates directly onto caller's `<r_out>` with zero copies.
+* Returning a value-class field or arena element (e.g. `Box<Point>.get()` returning `this.value` or `headValue(arena, head)`) automatically copies the struct's inline bytes onto caller's `<r_out>` (`ALLOC_STRUCT r_out` + `COPY_STRUCT`) before any local `RESET`, guaranteeing the returned struct never dangles.
 
-### 2.2 Multi-Stack Coloring for Concurrent `ArrayList.add`
-When two lists grow in the same loop:
-```java
-ArrayList<Long> evens = new ArrayList<>();
-ArrayList<Long> odds = new ArrayList<>();
-for (long i = 1; i <= 6; i++) {
-    if (i % 2 == 0) { evens.add(i); } else { odds.add(i); }
-}
-```
-The compiler tracks `open_vec_regions` and assigns `evens` to `r0` and `odds` to `r1`. Both stay open simultaneously on separate Data Stacks and are closed + reset cleanly when the scope ends.
+### 2.4 Dynamic Multi-Stack Coloring (Up to 32 Concurrent Lists)
+Each function scans its list declarations and requests as many scratch stacks as needed (up to 32 per thread, lazily allocated by `GvmRuntime`). For example, `ArrayList.partitionTwelveBuckets` in `samples/mixed-java-jless/` grows **12 `ArrayList<Long>`s concurrently** inside one loop.
 
-### 2.3 Live Open Arenas (`ArrayList<RBNode>`)
-Because `VEC_OPEN_STRUCT` stores the stable list reference immediately and `VEC_PUSH_STRUCT` updates the length header on every push, a Java program can interleave `nodes.add(new RBNode(...))` with `nodes.get(i).left = ...` and helper calls like `rotateLeft(nodes, root, x)` without closing or copying the arena.
-
-When `nodes.add(new RBNode(...))` constructs the temporary `RBNode`, the compiler automatically allocates it on a *different* scratch stack `r_tmp`, copies its raw contiguous bytes onto `nodes`'s tip (`VEC_PUSH_STRUCT`), and immediately executes `RESET r_tmp`. Thus inserting 50 nodes uses `2,408` bytes on `S0` and only `48` bytes peak on `S1`.
-
-### 2.4 Constant-Memory Loops
-Every `for`, enhanced `for (T v : list)`, and `while` body opens a fresh lexical scope. Any temporary value objects, `String`s, or scratch lists allocated inside the loop body trigger a `MARK r` on first use and a matching `RESET r` at the end of each iteration. A 1,000-iteration loop allocating 16-byte `Pair` objects uses **16 bytes peak memory**.
-
-### 2.5 Records & Inline Multi-Field Return Values
-Java `record` declarations compile to flat inline value classes with synthesized canonical constructors and zero-cost field accessors (`r.quot()`, `r.rem()`):
-```java
-record SearchResult(long val, boolean found) {}
-```
-Returning `new SearchResult(val, true)` allocates directly on the caller's `r_out` stack—no heap allocation and no GC.
+### 2.5 Constant-Memory Loops & Live Open Arenas
+* Loop bodies (`for`, enhanced `for-each`, `while`) open a fresh lexical scope with automatic `MARK`/`RESET`, keeping temporary struct allocations $O(1)$ across arbitrary iterations.
+* Live open arenas (`ArrayList<RBNode>`, `ArrayList<ListNode<T>>`, `ArrayList<MapSlot<K, V>>`) can be read, mutated, and passed to read/update helpers while open.
 
 ### 2.6 Sealed Interfaces → Inline Tagged Unions
-```java
-sealed interface Shape permits Rect, Square {
-    long area();
-}
-final class Rect implements Shape { long w; long h; ... }
-final class Square implements Shape { long side; ... }
-```
-1. Compiler validates permitted classes `Rect` (tag `0`) and `Square` (tag `1`) implement `area()`.
-2. Creates `UnionDef("Shape", [Rect, Square])` of size `8 + max(16, 8) = 24B`.
-3. Passing `r` to `doubleArea(Shape s)` emits `UNION_PACK r_scratch, Shape[tag=0]`.
-4. Calling `s.area()` emits a tag switch (`UNION_TAG` → `UNION_UNPACK` → `INVOKE Rect__area` or `Square__area`).
+`sealed interface Shape permits Rect, Square` compiles to a fixed-size inline tagged union (`[tag: u64][payload]`), lowering polymorphic dispatch to `UNION_TAG` → `UNION_UNPACK` → `INVOKE`.
 
 ### 2.7 `try`/`finally`, `switch`, `break`, `continue`, Short-Circuit `&&`/`||`
-* **`try`/`finally`:** Active `finally` blocks run from innermost to outermost on normal exit and before every `return`, `break`, or `continue` leaving the `try`—*after* return values are saved to temp locals and *before* `RESET` unwinds local marks.
-* **`break` / `continue`:** Before jumping out of inner scopes inside a loop or `switch`, the compiler runs enclosing `finally` blocks and emits `RESET` (and `VEC_CLOSE`) for any marks opened strictly deeper than the target construct's scope.
-* **`&&` / `||`:** Compiled with `DUP` + `JMP_IF_FALSE` so the right-hand side is not evaluated when short-circuited (essential for guards like `nodes.get(z).parent >= 0 && nodes.get(nodes.get(z).parent).color == 1`).
+* **`try`/`finally`:** Active `finally` blocks run from innermost to outermost on normal exit and before any `return`, `break`, or `continue` leaving the `try`—after saving return values and before `RESET`.
+* **`&&` / `||`:** Lowered with `DUP` + `JMP_IF_FALSE` for strict short-circuit evaluation.
 
 ---
 
 ## 3. Fundamental Zero-GC Restrictions on Java
 
-Because GVM has no heap or GC, the following standard Java patterns are **statically rejected**:
-
-1. **Inner-scope reference escape:** Assigning an object reference created in an inner `MARK`ed scope (`for` / `while` / `if`) to an outer variable raises `CompileError: lifetime escape violation`.
-2. **Recursive object references or collection fields inside value classes:** Value class / `record` fields must be primitives (`long`, `int`, `double`, `boolean`) or non-cyclic nested inline value classes (use `long` indices into an `ArrayList<Node>` arena for trees/graphs).
-3. **Mutating non-owning lists:** `ArrayList.add()` is only valid on a list variable that owns an open Data Stack tip (not a read-only parameter list).
-4. **Concurrent open containers bound:** At most $K$ (default 8) Data Stacks can hold simultaneously growing containers per thread.
+1. **Inner-scope reference escape:** Assigning an inner-scope reference to an outer variable raises `CompileException: lifetime escape violation`.
+2. **Recursive references or collection/`String` fields inside value classes:** Value class fields must be primitives or non-cyclic nested inline value classes (use `long` indices into an `ArrayList<Node>` arena).
+3. **Mutating non-owning lists:** `ArrayList.add()` is only legal on an owning local variable or an arena-bound parameter in a `GvmArena` method.
+4. **Concurrent open containers bound:** Up to 32 transient scratch stacks + 220 confined/pooled `GvmArena`s per thread on the JVM backend (plus unlimited escaping `Arena.ofAuto()` instances via ephemeral `S252` mounting).
 5. **Open `Object` boxing, reflection, dynamic classloading & detached shared-memory threads:** Disallowed without a heap/GC.
 
-See [`05-java-limitations-and-examples.md`](05-java-limitations-and-examples.md) for the complete breakdown of architectural vs. v0.2 compiler limitations and side-by-side rejected/valid Java code examples.
+See [`05-java-limitations-and-examples.md`](05-java-limitations-and-examples.md) for side-by-side rejected/valid examples and [`06-jvm-interop-and-jless.md`](06-jvm-interop-and-jless.md) for JVM `.class` interop and benchmarks.
 
 ---
 
 ## 4. Roadmap
 
-* **Native AOT Backend (C99 / x86-64 via `gcc -O3`):** Compile verified `.gvm` bytecode directly to standalone native Linux ELF binaries using `mmap` Data Stacks, turning `ALLOC` into a single `add` and `RESET` into a single `mov`.
-* **Generational Slot-Pool Arenas:** Standard library zero-GC pool for long-lived mutable collections with arbitrary deletions.
-* **Structured Concurrency:** Scoped virtual threads (`StructuredTaskScope`) that join before parent `RESET`, plus flat byte-copy queues for detached workers.
-* **Extended Types:** `byte`, `char`, `short`, `float`, `byte[]`, `HashMap<String, V>`, and `String` slicing/indexing (`charAt`, `substring`).
+* **Native AOT Backend (C99 / x86-64 via Panama FFM / `gcc -O3`):** Compile verified `.gvm` bytecode directly to native binaries with raw `mmap` pointers.
+* **Generational Slot-Pool Arenas & Free-Lists:** Reusable zero-GC pools for long-lived mutable collections with frequent deletions.
+* **Bidirectional `.jless` → `.java` Calls:** Two-phase stub compilation allowing `.jless` to invoke regular Java methods across a marshaling boundary.
+* **Structured Concurrency:** Scoped virtual threads (`StructuredTaskScope`) joining before parent `RESET`, plus flat byte-copy queues.
+* **Extended Types:** `byte`, `char`, `short`, `float`, `byte[]`, `HashMap<String, V>`, and `String` slicing (`charAt`, `substring`).

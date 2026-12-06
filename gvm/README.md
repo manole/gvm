@@ -1,76 +1,59 @@
-# GVM — Goose-Model Zero-GC Virtual Machine & Java Compiler
+# GVM / `.jless` — Goose-Model Zero-GC Virtual Machine & Java Compiler
 
-GVM is a JVM-inspired stack-based bytecode virtual machine built around **Goose-style zero-GC memory management**, paired with a compiler for a region-safe subset of Java.
+GVM is a JVM-inspired stack-based bytecode virtual machine built around **Goose-style zero-GC memory management**, paired with a **pure-Java `.jless` → JVM `.class` compiler** ([`compiler/JlessCompiler.java`](compiler/JlessCompiler.java)) and a Python reference VM.
 
 * **Zero GC / Zero Heap:** No tracing collector, no reference counting, no `malloc`/`free`, and no GC pauses.
-* **`mmap`-Backed Data Stacks:** Each execution thread owns 8 virtual-memory Data Stacks (`16 MiB` virtual reservation each, lazily committed by the OS). Allocations are bump-pointer increments; scope exits are $O(1)$ pointer rollbacks (`RESET`).
-* **Inline Contiguous Layouts:** Value classes, records, nested value classes, growable lists (`ArrayList<T>`), `String`s, flat `HashMap<Long, Long>` tables, and `sealed interface` tagged unions live inline as raw bytes with zero object headers and zero internal heap pointers.
-* **Load-Time Bytecode Verifier:** Static dataflow verifier enforces structured `MARK`/`RESET` nesting, no dangling return references, outlives invariants, and stack-tip exclusivity before execution.
+* **Dynamic Data Stacks & Automatic Memory Management:** Up to **32 lazily-allocated scratch stacks** (`S0..S31`), **220 confined/pooled `GvmArena` slots** (`S32..S251`), and an ephemeral **`Arena.ofAuto()` mount slot** (`S252`) per thread backed by auto-growing off-heap `MemorySegment`s. `GvmScopeOptimizer` automatically scalar-replaces non-escaping `.java` locals onto pooled zero-GC arenas (`0 B` heap) and leaves escaping collections on GC-managed `Arena.ofAuto()`.
+* **Inline Contiguous Layouts & Monomorphized Generics:** Value classes, `record`s, nested value classes, user-defined generics (`Box<T>`, `ListNode<T>`, `MapSlot<K, V>`, `<T> reverse(...)`), `ArrayList<T>`, `String`s, flat `HashMap<Long, Long>`, and `sealed interface` tagged unions live inline with zero heap boxing.
+* **Load-Time Bytecode Verifier:** Static dataflow verifier enforces structured `MARK`/`RESET` nesting, no dangling return references, outlives invariants, and stack-tip exclusivity before execution or `.class` emission.
 
 See [SPEC.md](SPEC.md) for the quick overview, or the detailed specification suite in [`spec/`](spec/):
-* [`spec/01-memory-model.md`](spec/01-memory-model.md) — `mmap` Data Stacks, packed 64-bit refs, exact inline byte layouts, and zero-GC Java idioms
-* [`spec/02-bytecode-isa.md`](spec/02-bytecode-isa.md) — Complete opcode reference table and `.gvm` v2 binary wire format
+* [`spec/01-memory-model.md`](spec/01-memory-model.md) — Off-heap Data Stacks, `GvmArena`, packed 64-bit refs, exact inline byte layouts, and zero-GC idioms
+* [`spec/02-bytecode-isa.md`](spec/02-bytecode-isa.md) — Complete opcode reference table (including `VEC_RESUME_*`) and `.gvm` v2 binary wire format
 * [`spec/03-verifier.md`](spec/03-verifier.md) — Abstract domain, dataflow join rules, formal safety invariants, and rejected counterexamples
-* [`spec/04-java-compiler.md`](spec/04-java-compiler.md) — Region inference, multi-stack coloring, Java feature translation, restrictions, and native AOT roadmap
-* [`spec/05-java-limitations-and-examples.md`](spec/05-java-limitations-and-examples.md) — Zero-GC architectural & v0.2 compiler limitations with rejected vs. valid Java code examples
+* [`spec/04-java-compiler.md`](spec/04-java-compiler.md) — Monomorphization, region inference, multi-stack coloring, `.jless` feature translation, and roadmap
+* [`spec/05-java-limitations-and-examples.md`](spec/05-java-limitations-and-examples.md) — Zero-GC architectural & compiler limits, rejected vs. valid `.jless` examples, and `.class` shipping tradeoffs
+* [`spec/06-jvm-interop-and-jless.md`](spec/06-jvm-interop-and-jless.md) — Pure-Java `.jless` → `.class` backend, `GvmRuntime`/`GvmArena`, mixed Gradle/Maven builds, Goose comparison, and HotSpot benchmarks
 
 ---
 
 ## Quick Start
 
-Requires Python 3.10+ (no external dependencies). Run from the repository root:
+Run from the repository root:
 
 ```bash
-# Run the demo (caller-owned output regions + inline object arena)
+# Build & run the mixed packaged .java + .jless sample & benchmarks on HotSpot JVM (OpenJDK 22+/25)
+./samples/mixed-java-jless/build.sh
+./samples/mixed-java-jless/build.sh -Xmx128m
+
+# Run Python reference VM examples
 python3 -m gvm.cli gvm/examples/Demo.java --stats
-
-# Run the zero-GC 50-node Red-Black Tree (with full RB invariant checks)
 python3 -m gvm.cli gvm/examples/RBTree.java --stats
-
-# Disassemble compiled GVM bytecode
 python3 -m gvm.cli gvm/examples/Demo.java --disasm
 
 # Emit a standalone .gvm binary and run it directly
 python3 -m gvm.cli gvm/examples/RBTree.java --emit /tmp/rbtree.gvm
 python3 -m gvm.cli /tmp/rbtree.gvm --stats
 
-# Run the mixed packaged .java + .jless sample project (with Gradle & Maven configs + IDE stubs)
-./samples/mixed-java-jless/build.sh
-
-# Run the test suite (21 tests, including pure-Java JlessCompiler & HotSpot JVM interop)
+# Run the full test suite (22 tests)
 python3 -m unittest discover -s gvm/tests -v
 ```
 
 ---
 
-## Supported Java Features (v0.2)
+## Package Layout
 
-* **Types:** `long`/`int` (`i64`), `double` (`f64`), `boolean`, `String` (`'static` literals + Data Stack `+` concatenation, `.length()`, `.equals()`), `ArrayList<Long>`, `ArrayList<Double>`, `ArrayList<ValueClass>` (`List<T>`), `HashMap<Long, Long>` (`Map<Long, Long>` flat open-addressed table on a Data Stack), `var`.
-* **Value Classes, Records & Methods:** Flat inline value classes, `record` declarations, nested inline value classes, constructors, static methods, and instance methods (`this`).
-* **Closed Interfaces (`sealed interface`):** Compiled to fixed-size inline tagged unions (`[tag: u64][payload]`) with zero heap boxing.
-* **Control Flow:** `if`/`else`, `for` (classic & enhanced `for (T v : list)`), `while`, `switch`/`case`/`default` (`:` and `->`), `break`/`continue`, `try`/`finally` (deterministic cleanup before `RESET`), primitive casts `(double)`/`(long)`/`(int)`.
-* **Zero-GC Safety Checks:** Statically rejects inner-scope reference escapes, recursive or collection fields inside value classes, and invalid `ArrayList.add` tip aliasing.
-
-### Zero-GC Idioms
-* **Trees / Graphs / Cycles:** Store nodes inline in an `ArrayList<Node>` Data Stack arena and link them with `long` indices (see [`examples/RBTree.java`](examples/RBTree.java)).
-* **Constant-Memory Loops:** Loop bodies automatically `MARK`/`RESET` their scratch Data Stacks on each iteration, keeping peak memory $O(1)$.
-
----
-
-## Repository Layout
-
-| File | Description |
+| File / Directory | Description |
 | :--- | :--- |
 | [`SPEC.md`](SPEC.md) | Formal GVM v0.2 specification (memory model, ISA, verifier rules) |
-| [`bytecode.py`](bytecode.py) | Opcodes, inline layout engine, `.gvm` binary codec, disassembler |
-| [`verifier.py`](verifier.py) | Load-time abstract-interpretation bytecode & lifetime verifier |
-| [`vm.py`](vm.py) | Zero-GC interpreter backed by OS `mmap` Data Stacks |
-| [`java_compiler.py`](java_compiler.py) | Python reference Java-subset lexer, parser, region inference, multi-stack coloring, codegen |
-| [`jvm_backend.py`](jvm_backend.py) | Direct GVM → JVM `.class` binary bytecode emitter (`0xCAFEBABE`, `MemorySegment`) |
-| [`compiler/`](compiler/JlessCompiler.java) | Pure-Java `.jless` → GVM → `.class` compiler (`Parser`, `Codegen`, `Verifier`, `JvmClassEmitter`, `JlessCompiler`) |
-| [`runtime/GvmRuntime.java`](runtime/GvmRuntime.java) | Off-heap `MemorySegment` Data Stack runtime for HotSpot JVM (OpenJDK 22+) |
-| [`../samples/mixed-java-jless/`](../samples/mixed-java-jless/README.md) | Packaged mixed `.java` + `.jless` project with `build.sh`, `build.gradle.kts`, `pom.xml`, and generated IDE stubs |
+| [`compiler/`](compiler/JlessCompiler.java) | Pure-Java `.jless` → GVM → `.class` compiler (`Bytecode`, `Parser`, `Monomorphizer`, `Codegen`, `Verifier`, `JvmClassEmitter`, `JlessCompiler`, `GvmScopeOptimizer`) |
+| [`runtime/`](runtime/GvmRuntime.java) | Off-heap `MemorySegment` Data Stack runtime (`GvmRuntime.java`), auto-growing pooled/auto `GvmArena.java`, and `GvmManaged.java` |
+| [`../samples/mixed-java-jless/`](../samples/mixed-java-jless/README.md) | Packaged mixed `.java` + `.jless` project (`ArrayList`, `LinkedList`, `HashMap`, `RBTree`, `FastStats`, `App.java`, Gradle/Maven/`build.sh`) |
+| [`bytecode.py`](bytecode.py) | Python reference opcodes, inline layout engine, `.gvm` binary codec, disassembler |
+| [`verifier.py`](verifier.py) | Python reference load-time abstract-interpretation bytecode & lifetime verifier |
+| [`vm.py`](vm.py) | Python reference zero-GC interpreter backed by OS `mmap` Data Stacks |
+| [`java_compiler.py`](java_compiler.py) | Python reference Java-subset compiler targeting GVM |
+| [`jvm_backend.py`](jvm_backend.py) | Python GVM → JVM `.class` binary bytecode emitter (`0xCAFEBABE`, `MemorySegment`) |
 | [`cli.py`](cli.py) | CLI for compiling (`.jless`/`.java` → `.gvm`/`.class`), disassembling, and executing |
-| [`examples/Demo.java`](examples/Demo.java) | `ArrayList` filtering (`r_out`) and inline value-object linked list |
-| [`examples/RBTree.java`](examples/RBTree.java) | Full zero-GC Red-Black Tree (50 nodes in 2,408 bytes, 0 GC pauses) |
-| [`tests/test_gvm.py`](tests/test_gvm.py) | End-to-end compiler, verifier, codec, and VM test suite |
+| [`examples/`](examples/RBTree.java) | Standalone examples (`Demo.java`, `RBTree.java`) |
+| [`tests/test_gvm.py`](tests/test_gvm.py) | End-to-end test suite (22 tests) |

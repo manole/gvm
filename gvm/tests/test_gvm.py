@@ -600,7 +600,9 @@ class TestGVM(unittest.TestCase):
                 [
                     "java", "-m", "jdk.compiler/com.sun.tools.javac.Main",
                     "-d", tmp, "-cp", tmp,
+                    str(root / "gvm" / "runtime" / "GvmManaged.java"),
                     str(root / "gvm" / "runtime" / "GvmRuntime.java"),
+                    str(root / "gvm" / "runtime" / "GvmArena.java"),
                     str(caller_src),
                 ],
                 check=True,
@@ -625,6 +627,7 @@ class TestGVM(unittest.TestCase):
 
         root = Path(__file__).resolve().parent.parent.parent
         compiler_files = [
+            str(root / "gvm" / "runtime" / "GvmManaged.java"),
             str(root / "gvm" / "runtime" / "GvmRuntime.java"),
             str(root / "gvm" / "runtime" / "GvmArena.java"),
             str(root / "gvm" / "compiler" / "Bytecode.java"),
@@ -634,6 +637,7 @@ class TestGVM(unittest.TestCase):
             str(root / "gvm" / "compiler" / "Codegen.java"),
             str(root / "gvm" / "compiler" / "JvmClassEmitter.java"),
             str(root / "gvm" / "compiler" / "JlessCompiler.java"),
+            str(root / "gvm" / "compiler" / "GvmScopeOptimizer.java"),
         ]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -724,14 +728,185 @@ class TestGVM(unittest.TestCase):
             self.assertIn("LinkedList<Long> test       : 10090", proc.stdout)
             self.assertIn("HashMap<L,L> test           : 2501", proc.stdout)
             self.assertIn("RBTree.verifyTree(2,000)    : true", proc.stdout)
+            self.assertIn("GvmScopeOptimizer:", proc.stdout)
+            self.assertIn("Auto-scoped local RBTree+Map: OK", proc.stdout)
+            self.assertIn("Escaping Arena.ofAuto() tree: valid=true", proc.stdout)
+            self.assertIn("300 live auto HashMaps      : sum=1345500", proc.stdout)
             self.assertIn("GvmArena cross-arena guard  : true", proc.stdout)
             self.assertIn("GvmArena use-after-close    : true", proc.stdout)
             self.assertIn(".jless JVM Heap = 0 B", proc.stdout)
             stub = sample / "build" / "generated-stubs" / "com" / "example" / "zerogc" / "HashMap.java"
             self.assertTrue(stub.exists())
-            self.assertIn("package com.example.zerogc;", stub.read_text(encoding="utf-8"))
+            stub_txt = stub.read_text(encoding="utf-8")
+            self.assertIn("package com.example.zerogc;", stub_txt)
+            self.assertIn("implements gvm.runtime.GvmManaged", stub_txt)
+            self.assertIn("public static HashMap create(long p0)", stub_txt)
         finally:
             shutil.rmtree(sample / "build", ignore_errors=True)
+
+    def test_gvm_scope_optimizer_auto_memory_and_escape_fallback(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+
+        if shutil.which("java") is None:
+            self.skipTest("java runtime not installed")
+
+        root = Path(__file__).resolve().parent.parent.parent
+        compiler_files = [
+            str(root / "gvm" / "runtime" / "GvmManaged.java"),
+            str(root / "gvm" / "runtime" / "GvmRuntime.java"),
+            str(root / "gvm" / "runtime" / "GvmArena.java"),
+            str(root / "gvm" / "compiler" / "Bytecode.java"),
+            str(root / "gvm" / "compiler" / "Verifier.java"),
+            str(root / "gvm" / "compiler" / "Parser.java"),
+            str(root / "gvm" / "compiler" / "Monomorphizer.java"),
+            str(root / "gvm" / "compiler" / "Codegen.java"),
+            str(root / "gvm" / "compiler" / "JvmClassEmitter.java"),
+            str(root / "gvm" / "compiler" / "JlessCompiler.java"),
+            str(root / "gvm" / "compiler" / "GvmScopeOptimizer.java"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(
+                ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", tmp, *compiler_files],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            jless_dir = root / "samples" / "mixed-java-jless" / "src" / "main" / "jless"
+            subprocess.run(
+                ["java", "-cp", tmp, "gvm.compiler.JlessCompiler", str(jless_dir), "-d", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            app_src = Path(tmp) / "AutoMemTest.java"
+            app_src.write_text(
+                """
+                import com.example.zerogc.HashMap;
+                import com.example.zerogc.RBTree;
+                import gvm.runtime.GvmArena;
+                import java.lang.management.ManagementFactory;
+
+                public class AutoMemTest {
+                    static long localSum(long n) {
+                        RBTree t = RBTree.create();
+                        long root = -1;
+                        for (long i = 0; i < n; i++) {
+                            root = t.insert(root, i * 17 + 3, i * 5);
+                        }
+                        return t.lookup(root, 10 * 17 + 3);
+                    }
+
+                    static void throwingLocal() {
+                        RBTree t = RBTree.create();
+                        long root = t.insert(-1, 1, 99);
+                        if (t.lookup(root, 1) == 99) {
+                            throw new IllegalStateException("boom");
+                        }
+                    }
+
+                    static long loopRecreate() {
+                        long acc = 0;
+                        for (int iter = 0; iter < 500; iter++) {
+                            HashMap m = HashMap.create(16);
+                            m.put(iter, iter, iter * 2L);
+                            acc += m.getSum(iter);
+                        }
+                        return acc;
+                    }
+
+                    static RBTree buildEscaping(long[] outRoot) {
+                        RBTree t = RBTree.create();
+                        long root = -1;
+                        for (long i = 0; i < 600; i++) {
+                            root = t.insert(root, i, i * 10);
+                        }
+                        outRoot[0] = root;
+                        return t;
+                    }
+
+                    public static void main(String[] args) throws Exception {
+                        // 1. Warm up localSum and assert 0 B JVM heap allocation!
+                        var tmx = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+                        for (int i = 0; i < 200; i++) localSum(200);
+                        tmx.getCurrentThreadAllocatedBytes(); // warm up MXBean
+                        long before = tmx.getCurrentThreadAllocatedBytes();
+                        long res = 0;
+                        for (int i = 0; i < 100; i++) res = localSum(200);
+                        long after = tmx.getCurrentThreadAllocatedBytes();
+                        System.out.println("localSum=" + res + " heap=" + (after - before));
+
+                        // 2. 500 throwing calls must not leak pooled arena slots
+                        int caught = 0;
+                        for (int i = 0; i < 500; i++) {
+                            try { throwingLocal(); } catch (IllegalStateException ex) { caught++; }
+                        }
+                        System.out.println("caught=" + caught);
+
+                        // 3. 500 loop recreations reuse pooled arena via O(1) reset
+                        System.out.println("loopRecreate=" + loopRecreate());
+
+                        // 4. Escaping Arena.ofAuto() cross-thread handoff + auto-growth from 16 KiB
+                        long[] outRoot = new long[1];
+                        RBTree esc = buildEscaping(outRoot);
+                        long[] crossThreadVal = new long[1];
+                        Thread worker = new Thread(() -> {
+                            crossThreadVal[0] = esc.lookup(outRoot[0], 555);
+                        });
+                        worker.start();
+                        worker.join();
+                        System.out.println("crossThread=" + crossThreadVal[0]);
+
+                        // 5. Explicit small GvmArena.open(4096) auto-grows transparently
+                        try (GvmArena tiny = GvmArena.open(4096)) {
+                            long h = RBTree.create(tiny);
+                            long root = -1;
+                            for (long i = 0; i < 1000; i++) {
+                                root = RBTree.insert(tiny, h, root, i, i * 2);
+                            }
+                            System.out.println("autoGrow=" + RBTree.lookup(tiny, h, root, 999) + " cap=" + (tiny.capacityBytes() > 4096));
+                        }
+                    }
+                }
+                """,
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", tmp, "-cp", tmp, str(app_src)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            opt = subprocess.run(
+                ["java", "-cp", tmp, "gvm.compiler.GvmScopeOptimizer", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("AutoMemTest.localSum: local RBTree -> scalar-replaced + pooled zero-GC arena", opt.stdout)
+            self.assertIn("AutoMemTest.throwingLocal: local RBTree -> scalar-replaced + pooled zero-GC arena", opt.stdout)
+            self.assertIn("AutoMemTest.loopRecreate: local HashMap -> scalar-replaced + pooled zero-GC arena", opt.stdout)
+            self.assertIn("AutoMemTest.buildEscaping: escaping RBTree -> kept Arena.ofAuto() off-heap", opt.stdout)
+
+            run = subprocess.run(
+                ["java", "-cp", tmp, "AutoMemTest"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                run.stdout.strip().splitlines(),
+                [
+                    "localSum=50 heap=0",
+                    "caught=500",
+                    "loopRecreate=374250",
+                    "crossThread=5550",
+                    "autoGrow=1998 cap=true",
+                ],
+            )
 
 
 if __name__ == "__main__":

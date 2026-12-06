@@ -43,10 +43,25 @@ val compileJless by tasks.registering(JavaExec::class) {
     )
 }
 
-// 3. Copy GvmRuntime into runtime classpath & wire compileJless before compileJava
+// 3. Wire compileJless before compileJava & run GvmScopeOptimizer right after compileJava
+val optimizeGvmScopes by tasks.registering(JavaExec::class) {
+    dependsOn(tasks.compileJava)
+    classpath = files(compilerClassesDir)
+    mainClass.set("gvm.compiler.GvmScopeOptimizer")
+    args(
+        tasks.compileJava.get().destinationDirectory.get().asFile.absolutePath,
+        jlessClassesDir.get().asFile.absolutePath
+    )
+}
+
 tasks.compileJava {
     dependsOn(compileJless)
     classpath += files(jlessClassesDir, compilerClassesDir)
+    finalizedBy(optimizeGvmScopes)
+}
+
+tasks.named("classes") {
+    dependsOn(optimizeGvmScopes)
 }
 
 dependencies {

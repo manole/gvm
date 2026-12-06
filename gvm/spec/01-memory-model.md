@@ -14,11 +14,15 @@ Every GVM thread owns three disjoint memory regions:
 |    - Activation frames: pc, locals[], region_map[]                |
 |    - Uniform 64-bit operand stack slots                           |
 +-------------------------------------------------------------------+
-| 2. Data Stacks: S0, S1, ..., S7 (default K = 8 per thread)        |
-|    - Each stack is a contiguous OS mmap() virtual reservation     |
-|      (default 16 MiB; physical pages committed lazily on touch)   |
-|    - Allocation:  sp = align8(sp + size)   [1 bump]               |
-|    - Deallocation: sp = saved_mark         [O(1) bulk wipe]       |
+| 2. Dynamic Data Stack Pool (per thread)                             |
+|    - Scratch stacks: S0..S31 (up to 32 lazily-allocated off-heap    |
+|      MemorySegments / OS mmap() reservations; Python VM uses 8)     |
+|    - Confined / pooled GvmArena slots: S32..S251 (220 auto-growing  |
+|      off-heap arenas per thread; pooled up to 16 warm per thread)   |
+|    - Ephemeral auto-GC arena mount slot: S252 (Arena.ofAuto() for   |
+|      escaping instances — unlimited live count, cross-thread safe)  |
+|    - Allocation:  sp = align8(sp + size)   [1 bump]                 |
+|    - Deallocation: sp = saved_mark         [O(1) bulk wipe]         |
 +-------------------------------------------------------------------+
 | 3. Static Read-Only Segment (stack_id = 0xFE / 'static)           |
 |    - Interned UTF-8 String literals                               |
@@ -44,9 +48,11 @@ Every reference on the operand stack or in locals is a single packed **64-bit in
 +-----------+-------------------------------------------------------+
 ```
 
-* `stack_id ∈ [0, K-1]`: index into the thread's Data Stacks.
+* `stack_id ∈ [0, 31]`: thread-local transient scratch Data Stacks (lazily allocated on first use).
+* `stack_id ∈ [32, 251]`: attached confined (`GvmArena.open()`) or per-thread pooled (`GvmArena.acquirePooled()`) auto-growing off-heap Data Stacks.
+* `stack_id = 252`: ephemeral mount slot for `GvmArena.openAuto()` (`Arena.ofAuto()`), bound per call and unbound on exit so `GvmRuntime` holds zero strong references to escaping collections.
 * `stack_id = 0xFE`: Static Read-Only Segment (`'static` lifetime).
-* **Stable Addresses:** Because a Data Stack's virtual base address never moves and containers only grow at the stack's tip, references into any value object, `ArrayList` element, or open arena **never dangle due to reallocation**.
+* **Stable Relative Handles & Auto-Growth:** Because every reference stores a base-relative `(stack_id, byte_offset)` pair rather than an absolute pointer, off-heap `GvmArena` segments transparently **auto-grow 2×** on overflow (`MemorySegment.copy`) while keeping 100% of existing handles valid.
 
 ---
 
@@ -140,6 +146,7 @@ union I:      | tag: u64 | concrete class bytes (inline)    |
 | :--- | :--- |
 | Trees, linked lists, cyclic graphs (`Node next`) | Flat `ArrayList<Node>` arena on a Data Stack + `long` indices (`-1` = NIL) |
 | Per-request / per-frame heap allocations (`new Obj()`) | Dedicated Data Stack wrapped in `MARK` / `RESET` per request/iteration |
-| Long-lived caches with deletions | Fixed-capacity slot pool / generational index arena on a long-lived Data Stack |
+| Local or long-lived indexes used from regular Java | Idiomatic `RBTree t = RBTree.create();` — `GvmScopeOptimizer` auto-injects pooled zero-GC arenas for locals (`0 B` heap) and keeps escaping instances on `Arena.ofAuto()` (or explicit `GvmArena.open()`) |
+| Generic containers (`ListNode<T>`, `MapSlot<K, V>`) | Compile-time monomorphized inline structs (`ListNode$Point` = 24B, `MapSlot$Long$Point` = 32B) |
 | Interface heap boxing (`Shape`) | `sealed interface` inline tagged union (`UNION_PACK` / `UNION_UNPACK`) |
 | Unstructured threads sharing mutable heap graphs | Scoped virtual threads (`StructuredTaskScope`, join before `RESET`) or flat byte-copy queues |

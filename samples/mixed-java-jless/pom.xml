@@ -45,6 +45,22 @@
                             </arguments>
                         </configuration>
                     </execution>
+                    <execution>
+                        <id>optimize-gvm-scopes</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>java</executable>
+                            <arguments>
+                                <argument>-cp</argument>
+                                <argument>target/jless-compiler</argument>
+                                <argument>gvm.compiler.GvmScopeOptimizer</argument>
+                                <argument>target/classes</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
 

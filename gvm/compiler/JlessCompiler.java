@@ -94,8 +94,22 @@ public final class JlessCompiler {
         if (!pkg.isEmpty()) {
             sb.append("package ").append(pkg).append(";\n\n");
         }
-        sb.append("public final class ").append(simpleName).append(" {\n");
+        boolean hasManaged = false;
         String prefix = simpleName + "__";
+        for (FunctionDef fn : mod.functions) {
+            if (fn.name.startsWith(prefix) && !fn.name.substring(prefix.length()).startsWith("init_")
+                    && fn.arenaRegion >= 0 && fn.returnTypes.size() == 1 && fn.returnTypes.get(0).isRef()) {
+                boolean anyRefParam = false;
+                for (ValueType pt : fn.paramTypes) if (pt.isRef()) anyRefParam = true;
+                if (!anyRefParam) { hasManaged = true; break; }
+            }
+        }
+        sb.append("public final class ").append(simpleName)
+                .append(hasManaged ? " implements gvm.runtime.GvmManaged {\n" : " {\n");
+        if (hasManaged) {
+            sb.append("    private ").append(simpleName).append("() {}\n");
+            sb.append("    public long offHeapBytes() { throw new UnsupportedOperationException(); }\n");
+        }
         for (FunctionDef fn : mod.functions) {
             if (fn.name.equals("main")) {
                 sb.append("    public static void main(String[] args) { throw new UnsupportedOperationException(); }\n");
@@ -126,6 +140,38 @@ public final class JlessCompiler {
                 sb.append("    public static ").append(retJava).append(" ").append(mname)
                         .append("(").append(String.join(", ", params))
                         .append(") { throw new UnsupportedOperationException(); }\n");
+
+                if (hasManaged) {
+                    boolean anyRefParam = false;
+                    for (ValueType pt : fn.paramTypes) if (pt.isRef()) anyRefParam = true;
+                    if (!anyRefParam && retVt.isRef()) {
+                        List<String> fParams = new ArrayList<>();
+                        for (int i = 0; i < fn.paramTypes.size(); i++) {
+                            String pt = switch (fn.paramTypes.get(i).kind()) {
+                                case F64 -> "double";
+                                case BOOL -> "boolean";
+                                default -> "long";
+                            };
+                            fParams.add(pt + " p" + i);
+                        }
+                        sb.append("    public static ").append(simpleName).append(" ").append(mname)
+                                .append("(").append(String.join(", ", fParams))
+                                .append(") { throw new UnsupportedOperationException(); }\n");
+                    } else if (!fn.paramTypes.isEmpty() && fn.paramTypes.get(0).isRef()) {
+                        List<String> iParams = new ArrayList<>();
+                        for (int i = 1; i < fn.paramTypes.size(); i++) {
+                            String pt = switch (fn.paramTypes.get(i).kind()) {
+                                case F64 -> "double";
+                                case BOOL -> "boolean";
+                                default -> "long";
+                            };
+                            iParams.add(pt + " p" + i);
+                        }
+                        sb.append("    public ").append(retJava).append(" ").append(mname)
+                                .append("(").append(String.join(", ", iParams))
+                                .append(") { throw new UnsupportedOperationException(); }\n");
+                    }
+                }
                 continue;
             }
             String retJava = javaBridgeType(retVt);

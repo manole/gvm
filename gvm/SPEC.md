@@ -14,11 +14,15 @@ A GVM thread owns **zero heap memory**. All runtime state lives in three regions
 |    - Activation frames: pc, locals[], region_map[]                |
 |    - Uniform 64-bit operand stack slots                           |
 +-------------------------------------------------------------------+
-| 2. Data Stacks: S0, S1, ..., S7 (default K = 8 per thread)        |
-|    - Each stack is a contiguous OS mmap() virtual reservation     |
-|      (default 16 MiB; physical pages committed lazily on touch)   |
-|    - Allocation:   sp = align8(sp + size)   [1 bump]              |
-|    - Deallocation: sp = saved_mark          [O(1) bulk wipe]      |
+| 2. Dynamic Data Stack Pool (per thread)                             |
+|    - Scratch stacks: S0..S31 (up to 32, lazily allocated via        |
+|      OS mmap() / off-heap MemorySegment; Python ref VM uses 8)      |
+|    - Long-lived / pooled GvmArena slots: S32..S251 (220 confined /  |
+|      pooled auto-growing off-heap arenas per thread)                |
+|    - Ephemeral auto-GC arena mount slot: S252 (Arena.ofAuto(),      |
+|      unlimited live escaping instances, cross-thread handoff safe)  |
+|    - Allocation:   sp = align8(sp + size)   [1 bump]                |
+|    - Deallocation: sp = saved_mark          [O(1) bulk wipe]        |
 +-------------------------------------------------------------------+
 | 3. Static Read-Only Segment (stack_id = 0xFE / 'static)           |
 |    - Interned UTF-8 String literals                               |
@@ -40,9 +44,11 @@ Every reference on the operand stack or in locals is a single packed 64-bit inte
 +-----------+-------------------------------------------------------+
 ```
 
-* `stack_id ∈ [0, K-1]`: index into the thread's Data Stacks.
+* `stack_id ∈ [0, 31]`: thread-local transient scratch Data Stacks (lazily allocated on demand).
+* `stack_id ∈ [32, 251]`: attached confined (`GvmArena.open()`) or per-thread pooled (`GvmArena.acquirePooled()`) auto-growing off-heap Data Stacks.
+* `stack_id = 252`: ephemeral mount slot for `GvmArena.openAuto()` (`Arena.ofAuto()`) escaping off-heap collections (bound for the duration of a single call and immediately unbound so `GvmRuntime` retains zero strong references).
 * `stack_id = 0xFE`: Static Read-Only Segment (`'static`).
-* **Stable Addresses:** Because a Data Stack's virtual base address never moves and containers grow strictly at the tip, references into any value object, `ArrayList` element, or open arena never dangle due to reallocation.
+* **Stable Relative Handles:** Because every handle stores a base-relative byte offset `(stack_id << 56) | offset` (never a raw native pointer), off-heap arena slabs can **auto-grow (2×)** via segment copy without invalidating any existing handle or reference.
 
 ---
 
@@ -162,6 +168,7 @@ fn Main__divMod<r0, r1, ...>(p0: i64, p1: i64) -> ref<r0, DivResult>
 | `0x3E` | `GET_SUBSTRUCT_REF` | `arg0: fidx`, `arg1: off` | `[ ref<r, P> -> ref<r, C> ]` |
 | `0x3F` | `COPY_STRUCT` | `arg0: sidx` | `[ dst_ref, src_ref -> ]` |
 | `0x35` / `0x60` / `0x36` | `VEC_OPEN_I64` / `_F64` / `_STRUCT` | `arg0: r` [, `arg1: sidx`] | `[ -> ref<r, vec<T>> ]` |
+| `0x64` / `0x65` / `0x66` | `VEC_RESUME_I64` / `_F64` / `_STRUCT` | `arg0: r` [, `arg1: sidx`] | `[ ref<r, vec<T>> -> ]` |
 | `0x37` / `0x61` / `0x38` | `VEC_PUSH_I64` / `_F64` / `_STRUCT` | `arg0: r` [, `arg1: sidx`] | `[ elem -> ]` |
 | `0x39` | `VEC_CLOSE` | `arg0: r` | `[ -> ]` |
 | `0x3A` | `VEC_LEN` | — | `[ vec_ref -> i64 ]` |
@@ -215,21 +222,23 @@ FrameState  = (stack, locals, mark_depths[num_regions], open_vecs[num_regions])
 
 ---
 
-## 7. Java-to-GVM Compiler Rules & Restrictions
+## 7. `.jless` / Java-to-GVM Compiler Rules & Restrictions
 
 ### Compiled Features (v0.2)
-* **Types:** `long`/`int`, `double`, `boolean`, `String`, `ArrayList<Long>`, `ArrayList<Double>`, `ArrayList<ValueClass>` (`List<T>`), `HashMap<Long, Long>` (`Map<Long, Long>`), `var`.
+* **Types:** `long`/`int`, `double`, `boolean`, `String`, `ArrayList<T>` (`List<T>`), `HashMap<Long, Long>` (`Map<Long, Long>`), `GvmArena`, `var`.
+* **User-Defined Generics (Compile-Time Monomorphization):** Generic value classes & records (`class Box<T>`, `record Pair<A, B>`, `class ListNode<T>`, `class MapSlot<K, V>`), nested generics, diamond constructors, and generic static methods with automatic type inference (`static <T> ArrayList<T> reverse(ArrayList<T> src)`).
 * **Classes, Records & Sealed Interfaces:** Flat inline value classes, `record` declarations, nested inline value classes, constructors, static & instance methods, `sealed interface ... permits ...` lowered to inline tagged unions.
-* **Region Inference:** Returned lists/value objects/strings automatically receive caller-owned `<r_out>`; concurrently growing `ArrayList`s are graph-colored onto separate Data Stacks; loop bodies automatically wrap scratch allocations in `MARK`/`RESET` for $O(1)$ peak memory.
+* **First-Class Arenas & Region Inference:** Caller-owned `GvmArena` (`AutoCloseable`) for long-lived stateful containers across regular Java calls; automatic `<r_out>` return regions (with inline auto-copy on struct returns); dynamic multi-stack coloring (up to 32 concurrent growing lists per thread); loop bodies wrap scratch allocations in `MARK`/`RESET` for $O(1)$ peak memory.
 * **Control Flow:** `if`/`else`, `for` (classic & enhanced `for (T v : list)`), `while`, `switch`/`case`/`default` (`:` and `->`), `break`/`continue`, `try`/`finally` (deterministic cleanup before `RESET`), short-circuiting `&&`/`||`, primitive casts `(double)`/`(long)`/`(int)`.
 
 ### Fundamental Zero-GC Restrictions (Statically Rejected)
 * **No inner-scope reference escapes** into outer variables or static fields (`CompileError: lifetime escape violation`).
-* **No recursive object references or collection fields inside value classes** (use flat `ArrayList<Node>` arenas with `long` indices instead—see `examples/RBTree.java`).
-* **No `add()` on non-owning `ArrayList`s** (lists must own an open Data Stack tip).
-* **Bounded concurrent open containers** (at most $K = 8$ simultaneously growing containers per thread).
+* **No recursive object references or collection fields inside value classes** (use flat `ArrayList<Node>` arenas with `long` indices instead—see `examples/RBTree.java` and `samples/mixed-java-jless/`).
+* **No `add()` on non-owning `ArrayList`s** (lists must own an open Data Stack tip or belong to an explicitly passed `GvmArena`).
+* **Bounded concurrent open containers** (up to 32 scratch stacks + 221 live `GvmArena`s per thread on the JVM backend).
 * **No open `Object` boxing / reflection / dynamic classloading** or detached threads sharing mutable object references.
 
-### Roadmap
-* **Native AOT Backend (C99 / x86-64 via `gcc -O3`):** Compile verified `.gvm` bytecode straight to standalone native ELF binaries with `mmap` Data Stacks (`ALLOC` = 1 `add`, `RESET` = 1 `mov`).
+### Backends & Roadmap
+* **JVM `.class` Backend (Implemented — `gvm.compiler.JlessCompiler` + `gvm.runtime.GvmRuntime`/`GvmArena`):** Compiles verified `.jless` files directly into standard JVM `.class` binaries (`0xCAFEBABE`) running on OpenJDK 22+/25 HotSpot alongside regular GC Java (see [`spec/06-jvm-interop-and-jless.md`](spec/06-jvm-interop-and-jless.md)).
+* **Native AOT Backend (Roadmap — C99 / x86-64 via Panama FFM / `gcc -O3`):** Compile verified `.gvm` bytecode directly to standalone native ELF/shared libraries with raw `mmap` pointers.
 * **Generational Slot Pools** for long-lived mutable collections with deletions, **structured virtual threads (`StructuredTaskScope`)**, and **flat byte-copy queues**.

@@ -69,7 +69,8 @@ When storing a reference `val` into a struct `ref`:
 
 ### Invariant 4 — Stack-Tip Exclusivity
 While `open_vecs[r] is not None`:
-* No `VEC_OPEN_* r`, `ALLOC_STRUCT r`, `MAP_NEW r`, `STR_CONCAT r`, `UNION_PACK r`, `MARK r`, or `RESET r` may execute on `r`.
+* No `VEC_OPEN_* r`, `VEC_RESUME_* r`, `ALLOC_STRUCT r`, `MAP_NEW r`, `STR_CONCAT r`, `UNION_PACK r`, `MARK r`, or `RESET r` may execute on `r`.
+* `VEC_RESUME_* r` requires `open_vecs[r] is None` and a matching `ref<r, vec<T>>` on top of the operand stack; it marks `open_vecs[r]` active until a matching `VEC_CLOSE r`.
 * Only `VEC_PUSH_* r` (matching the open vec's element type) and `VEC_CLOSE r` may mutate `r`'s bump pointer.
 * Read/in-place-write operations (`VEC_LEN`, `VEC_GET_*`, `VEC_SET_*`, `VEC_GET_ELEM_REF`, `GET_FIELD`, `SET_FIELD`) **are allowed** on `r` because `r`'s base address never moves and `len` is updated on every push.
 
@@ -80,7 +81,7 @@ While `open_vecs[r] is not None`:
 
 ### Invariant 6 — Call-Site Region Aliasing (`INVOKE`)
 For `INVOKE callee [r_0, ..., r_{m-1}]`:
-1. Compute `callee_mut_regions`: the set of callee regions that appear as the target of any allocating/marking opcode (`MARK`, `RESET`, `ALLOC_STRUCT`, `VEC_OPEN_*`, `STR_CONCAT`, `MAP_NEW`, `UNION_PACK`) inside `callee`.
+1. Compute `callee_mut_regions`: the set of callee regions that appear as the target of any allocating/marking opcode (`MARK`, `RESET`, `ALLOC_STRUCT`, `VEC_OPEN_*`, `VEC_RESUME_*`, `STR_CONCAT`, `MAP_NEW`, `UNION_PACK`) inside `callee`.
 2. For every callee region `c_r` mapped to caller region `cr = region_map[c_r]`:
    * If `open_vecs[cr] is not None` and `c_r ∈ callee_mut_regions`, **REJECT**.
    * Conversely, if `c_r ∉ callee_mut_regions` (e.g., `callee` only reads/mutates existing elements of an open arena like `rotateLeft(nodes, ...)`), passing `cr` is **proven safe**!

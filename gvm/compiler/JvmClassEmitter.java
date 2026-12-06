@@ -21,6 +21,7 @@ public final class JvmClassEmitter {
     private static final String RT_DESC = "L" + RT_INTERNAL + ";";
     private static final String ARENA_INTERNAL = "gvm/runtime/GvmArena";
     private static final String ARENA_DESC = "L" + ARENA_INTERNAL + ";";
+    private static final String MANAGED_INTERNAL = "gvm/runtime/GvmManaged";
 
     // JVM Opcodes
     private static final int OP_ICONST_0 = 0x03;
@@ -79,9 +80,14 @@ public final class JvmClassEmitter {
     private static final int OP_RETURN = 0xB1;
     private static final int OP_GETSTATIC = 0xB2;
     private static final int OP_PUTSTATIC = 0xB3;
+    private static final int OP_GETFIELD = 0xB4;
+    private static final int OP_PUTFIELD = 0xB5;
     private static final int OP_INVOKEVIRTUAL = 0xB6;
+    private static final int OP_INVOKESPECIAL = 0xB7;
     private static final int OP_INVOKESTATIC = 0xB8;
+    private static final int OP_NEW = 0xBB;
     private static final int OP_NEWARRAY = 0xBC;
+    private static final int OP_ATHROW = 0xBF;
     private static final int OP_WIDE = 0xC4;
     private static final int OP_GOTO_W = 0xC8;
 
@@ -238,6 +244,26 @@ public final class JvmClassEmitter {
             u2(cp.methodref(cls, name, desc));
         }
 
+        void invokespecial(String cls, String name, String desc) {
+            u1(OP_INVOKESPECIAL);
+            u2(cp.methodref(cls, name, desc));
+        }
+
+        void newObj(String cls) {
+            u1(OP_NEW);
+            u2(cp.cls(cls));
+        }
+
+        void getfield(String cls, String name, String desc) {
+            u1(OP_GETFIELD);
+            u2(cp.fieldref(cls, name, desc));
+        }
+
+        void putfield(String cls, String name, String desc) {
+            u1(OP_PUTFIELD);
+            u2(cp.fieldref(cls, name, desc));
+        }
+
         void getstatic(String cls, String name, String desc) {
             u1(OP_GETSTATIC);
             u2(cp.fieldref(cls, name, desc));
@@ -261,13 +287,20 @@ public final class JvmClassEmitter {
         byte[] toBytes() { return Arrays.copyOf(data, len); }
     }
 
-    private record MethodRec(int access, String name, String desc, byte[] code, int maxStack, int maxLocals) {}
+    private record ExcEntry(int startPc, int endPc, int handlerPc, int catchType) {}
+
+    private record MethodRec(int access, String name, String desc, byte[] code, int maxStack, int maxLocals, List<ExcEntry> exceptions) {
+        MethodRec(int access, String name, String desc, byte[] code, int maxStack, int maxLocals) {
+            this(access, name, desc, code, maxStack, maxLocals, List.of());
+        }
+    }
 
     private final Module module;
     private final String className;
     private final String simpleName;
     private final ConstantPool cp = new ConstantPool();
     private final List<MethodRec> methods = new ArrayList<>();
+    private boolean hasManagedObjectApi = false;
 
     public JvmClassEmitter(Module module, String className) {
         this.module = module;
@@ -318,9 +351,32 @@ public final class JvmClassEmitter {
         return bridgeParamDesc(vt);
     }
 
+    private boolean isArenaCreator(FunctionDef fn) {
+        if (fn.arenaRegion < 0 || fn.returnTypes.size() != 1 || !fn.returnTypes.get(0).isRef()) {
+            return false;
+        }
+        for (ValueType pt : fn.paramTypes) {
+            if (pt.isRef()) return false;
+        }
+        return true;
+    }
+
+    private boolean isArenaInstanceOp(FunctionDef fn) {
+        return fn.arenaRegion >= 0 && !fn.paramTypes.isEmpty() && fn.paramTypes.get(0).isRef();
+    }
+
     public byte[] emitClassBytes() {
         Verifier.verifyModule(module);
+        String prefix = simpleName + "__";
+        for (FunctionDef fn : module.functions) {
+            if (fn.name.startsWith(prefix) && !fn.name.substring(prefix.length()).startsWith("init_")
+                    && isArenaCreator(fn)) {
+                hasManagedObjectApi = true;
+                break;
+            }
+        }
         if (!module.stringPool.isEmpty()) emitClinit();
+        if (hasManagedObjectApi) emitManagedObjectSupport();
         for (FunctionDef fn : module.functions) {
             emitInternalFunction(fn);
             maybeEmitPublicBridge(fn);
@@ -328,9 +384,14 @@ public final class JvmClassEmitter {
 
         int thisCls = cp.cls(className);
         int superCls = cp.cls("java/lang/Object");
+        int managedIface = hasManagedObjectApi ? cp.cls(MANAGED_INTERNAL) : 0;
         int codeAttrName = cp.utf8("Code");
         int strFieldName = module.stringPool.isEmpty() ? 0 : cp.utf8("_gvm$strings");
         int strFieldDesc = module.stringPool.isEmpty() ? 0 : cp.utf8("[J");
+        int arenaFieldName = hasManagedObjectApi ? cp.utf8("_gvm$arena") : 0;
+        int arenaFieldDesc = hasManagedObjectApi ? cp.utf8(ARENA_DESC) : 0;
+        int handleFieldName = hasManagedObjectApi ? cp.utf8("_gvm$handle") : 0;
+        int handleFieldDesc = hasManagedObjectApi ? cp.utf8("J") : 0;
 
         // Pre-intern all method name & desc UTF8s before serializing ConstantPool
         int[] mNameIdx = new int[methods.size()];
@@ -351,15 +412,30 @@ public final class JvmClassEmitter {
             out.writeShort(ACC_PUBLIC | ACC_SUPER | ACC_FINAL);
             out.writeShort(thisCls);
             out.writeShort(superCls);
-            out.writeShort(0); // interfaces
-
-            if (!module.stringPool.isEmpty()) {
+            if (hasManagedObjectApi) {
                 out.writeShort(1);
+                out.writeShort(managedIface);
+            } else {
+                out.writeShort(0);
+            }
+
+            int fieldCount = (module.stringPool.isEmpty() ? 0 : 1) + (hasManagedObjectApi ? 2 : 0);
+            out.writeShort(fieldCount);
+            if (!module.stringPool.isEmpty()) {
                 out.writeShort(ACC_PRIVATE | ACC_STATIC | ACC_FINAL);
                 out.writeShort(strFieldName);
                 out.writeShort(strFieldDesc);
                 out.writeShort(0);
-            } else {
+            }
+            if (hasManagedObjectApi) {
+                out.writeShort(ACC_PRIVATE | ACC_FINAL);
+                out.writeShort(arenaFieldName);
+                out.writeShort(arenaFieldDesc);
+                out.writeShort(0);
+
+                out.writeShort(ACC_PRIVATE | ACC_FINAL);
+                out.writeShort(handleFieldName);
+                out.writeShort(handleFieldDesc);
                 out.writeShort(0);
             }
 
@@ -371,12 +447,18 @@ public final class JvmClassEmitter {
                 out.writeShort(mDescIdx[i]);
                 out.writeShort(1); // 1 attribute: Code
                 out.writeShort(codeAttrName);
-                out.writeInt(12 + m.code().length);
+                out.writeInt(12 + m.code().length + m.exceptions().size() * 8);
                 out.writeShort(m.maxStack());
                 out.writeShort(m.maxLocals());
                 out.writeInt(m.code().length);
                 out.write(m.code());
-                out.writeShort(0); // exception_table_length
+                out.writeShort(m.exceptions().size());
+                for (ExcEntry ex : m.exceptions()) {
+                    out.writeShort(ex.startPc());
+                    out.writeShort(ex.endPc());
+                    out.writeShort(ex.handlerPc());
+                    out.writeShort(ex.catchType());
+                }
                 out.writeShort(0); // code attributes_count
             }
 
@@ -385,6 +467,29 @@ public final class JvmClassEmitter {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    private void emitManagedObjectSupport() {
+        // private <init>(GvmArena arena, long handle)
+        CodeBuf ctor = new CodeBuf(cp);
+        ctor.varOp(OP_ALOAD, 0);
+        ctor.invokespecial("java/lang/Object", "<init>", "()V");
+        ctor.varOp(OP_ALOAD, 0);
+        ctor.varOp(OP_ALOAD, 1);
+        ctor.putfield(className, "_gvm$arena", ARENA_DESC);
+        ctor.varOp(OP_ALOAD, 0);
+        ctor.varOp(OP_LLOAD, 2);
+        ctor.putfield(className, "_gvm$handle", "J");
+        ctor.u1(OP_RETURN);
+        methods.add(new MethodRec(ACC_PRIVATE, "<init>", "(" + ARENA_DESC + "J)V", ctor.toBytes(), 4, 4));
+
+        // public long offHeapBytes()
+        CodeBuf bytes = new CodeBuf(cp);
+        bytes.varOp(OP_ALOAD, 0);
+        bytes.getfield(className, "_gvm$arena", ARENA_DESC);
+        bytes.invokevirtual(ARENA_INTERNAL, "usedBytes", "()J");
+        bytes.u1(OP_LRETURN);
+        methods.add(new MethodRec(ACC_PUBLIC, "offHeapBytes", "()J", bytes.toBytes(), 4, 1));
     }
 
     private void emitClinit() {
@@ -684,9 +789,16 @@ public final class JvmClassEmitter {
         String javaName = fn.name.substring(prefix.length());
         if (javaName.startsWith("init_") || fn.returnTypes.size() > 1) return;
 
-        // First-class GvmArena bridge: `public static <ret> m(GvmArena arena, ...)`
+        // First-class GvmArena bridge + idiomatic arena-free auto-managed factory/instance API
         if (fn.arenaRegion >= 0) {
             emitArenaPublicBridge(fn, javaName);
+            if (hasManagedObjectApi) {
+                if (isArenaCreator(fn)) {
+                    emitManagedFactory(fn, javaName);
+                } else if (isArenaInstanceOp(fn)) {
+                    emitManagedInstanceMethod(fn, javaName);
+                }
+            }
             return;
         }
 
@@ -841,15 +953,22 @@ public final class JvmClassEmitter {
         }
         int rtSlot = nextSlot++;
         int arenaSidSlot = nextSlot++;
+        int retSlot = -1;
+        if (retVt.kind() != TypeKind.VOID) {
+            retSlot = nextSlot;
+            nextSlot += 2;
+        }
+        int excSlot = nextSlot++;
 
-        // Fetch GvmRuntime directly from arena (zero ThreadLocal lookup) and verify arena is open
+        // Enter arena (confined/pooled: zero ThreadLocal lookup; auto: ephemeral mount on S252)
         cb.varOp(OP_ALOAD, 0);
-        cb.invokevirtual(ARENA_INTERNAL, "runtime", "()" + RT_DESC);
+        cb.invokevirtual(ARENA_INTERNAL, "enterRuntime", "()" + RT_DESC);
         cb.varOp(OP_ASTORE, rtSlot);
         cb.varOp(OP_ALOAD, 0);
-        cb.invokevirtual(ARENA_INTERNAL, "stackId", "()I");
+        cb.invokevirtual(ARENA_INTERNAL, "enterStackId", "()I");
         cb.varOp(OP_ISTORE, arenaSidSlot);
 
+        int tryStart = cb.pos();
         // Push validated GVM arguments
         for (int i = 0; i < fn.paramTypes.size(); i++) {
             ValueType pt = fn.paramTypes.get(i);
@@ -868,7 +987,7 @@ public final class JvmClassEmitter {
             }
         }
 
-        // Region map: r0 = arena.stackId() (S32..S252), r1.. = scratch stacks S0, S1, ...
+        // Region map: r0 = arena stackId (S32..S251 or S252), r1.. = scratch stacks S0, S1, ...
         for (int r = 0; r < fn.numRegions; r++) {
             if (r == fn.arenaRegion) cb.varOp(OP_ILOAD, arenaSidSlot);
             else cb.pushInt(r - 1);
@@ -876,11 +995,25 @@ public final class JvmClassEmitter {
         cb.varOp(OP_ALOAD, rtSlot);
         cb.invokestatic(className, "_gvm$" + fn.name, internalFnDesc(fn));
 
+        if (retVt.kind() == TypeKind.F64) {
+            cb.varOp(OP_DSTORE, retSlot);
+        } else if (retVt.kind() != TypeKind.VOID) {
+            cb.varOp(OP_LSTORE, retSlot);
+        }
+        int tryEnd = cb.pos();
+
+        // Normal exit: leave arena
+        cb.varOp(OP_ALOAD, 0);
+        cb.varOp(OP_ALOAD, rtSlot);
+        cb.invokevirtual(ARENA_INTERNAL, "leave", "(" + RT_DESC + ")V");
+
         if (retVt.kind() == TypeKind.VOID) {
             cb.u1(OP_RETURN);
         } else if (retVt.kind() == TypeKind.F64) {
+            cb.varOp(OP_DLOAD, retSlot);
             cb.u1(OP_DRETURN);
         } else if (retVt.kind() == TypeKind.BOOL) {
+            cb.varOp(OP_LLOAD, retSlot);
             cb.u1(OP_LCONST_0);
             cb.u1(OP_LCMP);
             cb.u1(OP_IFEQ);
@@ -891,8 +1024,18 @@ public final class JvmClassEmitter {
             cb.u1(OP_ICONST_0);
             cb.u1(OP_IRETURN);
         } else {
+            cb.varOp(OP_LLOAD, retSlot);
             cb.u1(OP_LRETURN);
         }
+
+        // Exception exit: leave arena before rethrowing
+        int handlerPc = cb.pos();
+        cb.varOp(OP_ASTORE, excSlot);
+        cb.varOp(OP_ALOAD, 0);
+        cb.varOp(OP_ALOAD, rtSlot);
+        cb.invokevirtual(ARENA_INTERNAL, "leave", "(" + RT_DESC + ")V");
+        cb.varOp(OP_ALOAD, excSlot);
+        cb.u1(OP_ATHROW);
 
         methods.add(new MethodRec(
                 ACC_PUBLIC | ACC_STATIC,
@@ -900,6 +1043,122 @@ public final class JvmClassEmitter {
                 bridgeDesc,
                 cb.toBytes(),
                 Math.max(16, fn.paramTypes.size() * 2 + fn.numRegions + 6),
+                nextSlot + 2,
+                List.of(new ExcEntry(tryStart, tryEnd, handlerPc, 0))
+        ));
+    }
+
+    /**
+     * Emits arena-free static factory: `public static <ClassName> create(p0, ...)`
+     * Default runtime behavior uses `GvmArena.openAuto()` (GC-managed off-heap slab).
+     * When non-escaping in a Java caller, `GvmScopeOptimizer` rewrites this to a pooled arena + scalar handle (0 B heap).
+     */
+    private void emitManagedFactory(FunctionDef fn, String javaName) {
+        List<String> userParams = new ArrayList<>();
+        for (ValueType pt : fn.paramTypes) {
+            userParams.add(switch (pt.kind()) {
+                case F64 -> "D";
+                case BOOL -> "Z";
+                default -> "J";
+            });
+        }
+        String factoryDesc = "(" + String.join("", userParams) + ")L" + className + ";";
+        String staticArenaDesc = "(" + ARENA_DESC + String.join("", userParams) + ")J";
+
+        CodeBuf cb = new CodeBuf(cp);
+        int[] inSlots = new int[userParams.size()];
+        int nextSlot = 0;
+        for (int i = 0; i < userParams.size(); i++) {
+            inSlots[i] = nextSlot;
+            nextSlot += (userParams.get(i).equals("J") || userParams.get(i).equals("D")) ? 2 : 1;
+        }
+        int arenaSlot = nextSlot++;
+        int handleSlot = nextSlot;
+        nextSlot += 2;
+
+        cb.invokestatic(ARENA_INTERNAL, "openAuto", "()" + ARENA_DESC);
+        cb.varOp(OP_ASTORE, arenaSlot);
+
+        cb.varOp(OP_ALOAD, arenaSlot);
+        for (int i = 0; i < userParams.size(); i++) {
+            String pd = userParams.get(i);
+            if (pd.equals("D")) cb.varOp(OP_DLOAD, inSlots[i]);
+            else if (pd.equals("Z")) cb.varOp(OP_ILOAD, inSlots[i]);
+            else cb.varOp(OP_LLOAD, inSlots[i]);
+        }
+        cb.invokestatic(className, javaName, staticArenaDesc);
+        cb.varOp(OP_LSTORE, handleSlot);
+
+        cb.newObj(className);
+        cb.u1(OP_DUP);
+        cb.varOp(OP_ALOAD, arenaSlot);
+        cb.varOp(OP_LLOAD, handleSlot);
+        cb.invokespecial(className, "<init>", "(" + ARENA_DESC + "J)V");
+        cb.u1(OP_ARETURN);
+
+        methods.add(new MethodRec(
+                ACC_PUBLIC | ACC_STATIC,
+                javaName,
+                factoryDesc,
+                cb.toBytes(),
+                Math.max(8, userParams.size() * 2 + 6),
+                nextSlot + 2
+        ));
+    }
+
+    /**
+     * Emits arena-free instance method: `public <ret> op(p1, ...)` delegating to `op(this._gvm$arena, this._gvm$handle, p1, ...)`.
+     */
+    private void emitManagedInstanceMethod(FunctionDef fn, String javaName) {
+        ValueType retVt = fn.returnTypes.isEmpty() ? ValueType.voidType() : fn.returnTypes.get(0);
+        String retDesc = switch (retVt.kind()) {
+            case VOID -> "V";
+            case F64 -> "D";
+            case BOOL -> "Z";
+            default -> "J";
+        };
+        List<String> extraParams = new ArrayList<>();
+        for (int i = 1; i < fn.paramTypes.size(); i++) {
+            extraParams.add(switch (fn.paramTypes.get(i).kind()) {
+                case F64 -> "D";
+                case BOOL -> "Z";
+                default -> "J";
+            });
+        }
+        String instDesc = "(" + String.join("", extraParams) + ")" + retDesc;
+        String staticArenaDesc = "(" + ARENA_DESC + "J" + String.join("", extraParams) + ")" + retDesc;
+
+        CodeBuf cb = new CodeBuf(cp);
+        int[] inSlots = new int[extraParams.size()];
+        int nextSlot = 1; // slot 0 = this
+        for (int i = 0; i < extraParams.size(); i++) {
+            inSlots[i] = nextSlot;
+            nextSlot += (extraParams.get(i).equals("J") || extraParams.get(i).equals("D")) ? 2 : 1;
+        }
+
+        cb.varOp(OP_ALOAD, 0);
+        cb.getfield(className, "_gvm$arena", ARENA_DESC);
+        cb.varOp(OP_ALOAD, 0);
+        cb.getfield(className, "_gvm$handle", "J");
+        for (int i = 0; i < extraParams.size(); i++) {
+            String pd = extraParams.get(i);
+            if (pd.equals("D")) cb.varOp(OP_DLOAD, inSlots[i]);
+            else if (pd.equals("Z")) cb.varOp(OP_ILOAD, inSlots[i]);
+            else cb.varOp(OP_LLOAD, inSlots[i]);
+        }
+        cb.invokestatic(className, javaName, staticArenaDesc);
+
+        if (retDesc.equals("V")) cb.u1(OP_RETURN);
+        else if (retDesc.equals("D")) cb.u1(OP_DRETURN);
+        else if (retDesc.equals("Z")) cb.u1(OP_IRETURN);
+        else cb.u1(OP_LRETURN);
+
+        methods.add(new MethodRec(
+                ACC_PUBLIC,
+                javaName,
+                instDesc,
+                cb.toBytes(),
+                Math.max(8, extraParams.size() * 2 + 6),
                 nextSlot + 2
         ));
     }

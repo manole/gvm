@@ -17,8 +17,10 @@ import java.nio.charset.StandardCharsets;
 public final class GvmRuntime {
     public static final int NUM_SCRATCH_STACKS = 32;
     public static final int ARENA_STACK_BASE = 32;
-    public static final int MAX_DATA_STACKS = 253; // 0..31 scratch, 32..252 GvmArena, 0xFE = static
+    public static final int AUTO_STACK_ID = 252; // ephemeral mount slot for Arena.ofAuto()-backed GvmArenas
+    public static final int MAX_DATA_STACKS = 253; // 0..31 scratch, 32..251 confined/pooled GvmArena, 252 auto mount, 0xFE static
     public static final int STATIC_STACK_ID = 0xFE;
+    private static final int MAX_POOLED_ARENAS = 16;
     public static final long DEFAULT_STACK_BYTES = 64L * 1024L * 1024L;
     private static final long OFFSET_MASK = 0x00FFFFFFFFFFFFFFL;
     private static final int MAP_HEADER_SIZE = 16;
@@ -46,6 +48,11 @@ public final class GvmRuntime {
     public final long[] openVecHdr;
     public final long[] openVecLen;
     private final boolean[] arenaSlotUsed;
+    final GvmArena[] attachedArenas;
+    private final GvmArena[] arenaPool;
+    private int arenaPoolTop;
+    private GvmArena[] autoBindStack;
+    private int autoBindDepth;
     public long bumpAllocs;
     public long resets;
 
@@ -65,6 +72,13 @@ public final class GvmRuntime {
         this.openVecHdr = new long[MAX_DATA_STACKS];
         this.openVecLen = new long[MAX_DATA_STACKS];
         this.arenaSlotUsed = new boolean[MAX_DATA_STACKS];
+        this.attachedArenas = new GvmArena[MAX_DATA_STACKS];
+        this.arenaPool = new GvmArena[MAX_POOLED_ARENAS];
+        this.arenaPoolTop = 0;
+        this.autoBindStack = new GvmArena[8];
+        this.autoBindDepth = 0;
+        this.marks[AUTO_STACK_ID] = new long[64];
+        this.openVecHdr[AUTO_STACK_ID] = -1L;
         // Pre-allocate first 4 scratch stacks for zero lazy-init cost on common hot paths
         for (int i = 0; i < 4; i++) {
             ensureScratchStack(i);
@@ -86,28 +100,45 @@ public final class GvmRuntime {
         return seg;
     }
 
-    int attachArena(MemorySegment seg, long byteSize) {
-        for (int sid = ARENA_STACK_BASE; sid < MAX_DATA_STACKS; sid++) {
+    int attachArena(GvmArena arenaObj, MemorySegment seg, long byteSize) {
+        int sid = findFreeArenaSlot();
+        if (sid < 0 && arenaPoolTop > 0) {
+            // Reclaim a cached pooled arena if confined slots are full
+            GvmArena evicted = arenaPool[--arenaPoolTop];
+            arenaPool[arenaPoolTop] = null;
+            evicted.closeInternal();
+            sid = findFreeArenaSlot();
+        }
+        if (sid < 0) {
+            throw new IllegalStateException("Exceeded maximum live GvmArenas per thread (" + (AUTO_STACK_ID - ARENA_STACK_BASE) + ")");
+        }
+        arenaSlotUsed[sid] = true;
+        attachedArenas[sid] = arenaObj;
+        stacks[sid] = seg;
+        stackCapacities[sid] = byteSize;
+        sp[sid] = 0L;
+        peak[sid] = 0L;
+        if (marks[sid] == null) {
+            marks[sid] = new long[64];
+        }
+        markTop[sid] = 0;
+        openVecHdr[sid] = -1L;
+        openVecLen[sid] = 0L;
+        return sid;
+    }
+
+    private int findFreeArenaSlot() {
+        for (int sid = ARENA_STACK_BASE; sid < AUTO_STACK_ID; sid++) {
             if (!arenaSlotUsed[sid]) {
-                arenaSlotUsed[sid] = true;
-                stacks[sid] = seg;
-                stackCapacities[sid] = byteSize;
-                sp[sid] = 0L;
-                peak[sid] = 0L;
-                if (marks[sid] == null) {
-                    marks[sid] = new long[64];
-                }
-                markTop[sid] = 0;
-                openVecHdr[sid] = -1L;
-                openVecLen[sid] = 0L;
                 return sid;
             }
         }
-        throw new IllegalStateException("Exceeded maximum live GvmArenas per thread (" + (MAX_DATA_STACKS - ARENA_STACK_BASE) + ")");
+        return -1;
     }
 
     void detachArena(int sid) {
         arenaSlotUsed[sid] = false;
+        attachedArenas[sid] = null;
         stacks[sid] = null;
         stackCapacities[sid] = 0L;
         sp[sid] = 0L;
@@ -117,6 +148,80 @@ public final class GvmRuntime {
         openVecLen[sid] = 0L;
     }
 
+    GvmArena acquirePooledArena() {
+        if (arenaPoolTop > 0) {
+            GvmArena a = arenaPool[--arenaPoolTop];
+            arenaPool[arenaPoolTop] = null;
+            int sid = a.enterStackId();
+            sp[sid] = 0L;
+            markTop[sid] = 0;
+            openVecHdr[sid] = -1L;
+            openVecLen[sid] = 0L;
+            return a;
+        }
+        return new GvmArena(this, GvmArena.INITIAL_POOLED_BYTES, true);
+    }
+
+    void releasePooledArena(GvmArena a) {
+        int sid = a.enterStackId();
+        sp[sid] = 0L;
+        markTop[sid] = 0;
+        openVecHdr[sid] = -1L;
+        openVecLen[sid] = 0L;
+        resets++;
+        if (arenaPoolTop < MAX_POOLED_ARENAS) {
+            arenaPool[arenaPoolTop++] = a;
+        } else {
+            a.closeInternal();
+        }
+    }
+
+    void bindAutoArena(GvmArena a) {
+        GvmArena prev = attachedArenas[AUTO_STACK_ID];
+        if (prev != null) {
+            prev.snapshotFromRuntime(this);
+            if (autoBindDepth == autoBindStack.length) {
+                GvmArena[] grown = new GvmArena[autoBindStack.length * 2];
+                System.arraycopy(autoBindStack, 0, grown, 0, autoBindStack.length);
+                autoBindStack = grown;
+            }
+            autoBindStack[autoBindDepth++] = prev;
+        }
+        attachedArenas[AUTO_STACK_ID] = a;
+        stacks[AUTO_STACK_ID] = a.segment();
+        stackCapacities[AUTO_STACK_ID] = a.capacity();
+        sp[AUTO_STACK_ID] = a.savedSp();
+        peak[AUTO_STACK_ID] = a.savedPeak();
+        markTop[AUTO_STACK_ID] = 0;
+        openVecHdr[AUTO_STACK_ID] = a.savedOpenVecHdr();
+        openVecLen[AUTO_STACK_ID] = a.savedOpenVecLen();
+    }
+
+    void unbindAutoArena(GvmArena a) {
+        a.snapshotFromRuntime(this);
+        if (autoBindDepth > 0) {
+            GvmArena prev = autoBindStack[--autoBindDepth];
+            autoBindStack[autoBindDepth] = null;
+            attachedArenas[AUTO_STACK_ID] = prev;
+            stacks[AUTO_STACK_ID] = prev.segment();
+            stackCapacities[AUTO_STACK_ID] = prev.capacity();
+            sp[AUTO_STACK_ID] = prev.savedSp();
+            peak[AUTO_STACK_ID] = prev.savedPeak();
+            markTop[AUTO_STACK_ID] = 0;
+            openVecHdr[AUTO_STACK_ID] = prev.savedOpenVecHdr();
+            openVecLen[AUTO_STACK_ID] = prev.savedOpenVecLen();
+        } else {
+            attachedArenas[AUTO_STACK_ID] = null;
+            stacks[AUTO_STACK_ID] = null;
+            stackCapacities[AUTO_STACK_ID] = 0L;
+            sp[AUTO_STACK_ID] = 0L;
+            peak[AUTO_STACK_ID] = 0L;
+            markTop[AUTO_STACK_ID] = 0;
+            openVecHdr[AUTO_STACK_ID] = -1L;
+            openVecLen[AUTO_STACK_ID] = 0L;
+        }
+    }
+
     public static GvmRuntime current() {
         return THREAD_RT.get();
     }
@@ -124,14 +229,14 @@ public final class GvmRuntime {
     public void resetStats() {
         this.bumpAllocs = 0;
         this.resets = 0;
-        for (int i = 0; i < NUM_SCRATCH_STACKS; i++) {
+        for (int i = 0; i < MAX_DATA_STACKS; i++) {
             this.peak[i] = this.sp[i];
         }
     }
 
     public long totalPeakBytes() {
         long sum = 0;
-        for (int i = 0; i < NUM_SCRATCH_STACKS; i++) {
+        for (int i = 0; i < MAX_DATA_STACKS; i++) {
             sum += peak[i];
         }
         return sum;
@@ -139,7 +244,7 @@ public final class GvmRuntime {
 
     public long totalFinalBytes() {
         long sum = 0;
-        for (int i = 0; i < NUM_SCRATCH_STACKS; i++) {
+        for (int i = 0; i < MAX_DATA_STACKS; i++) {
             sum += sp[i];
         }
         return sum;
@@ -168,7 +273,12 @@ public final class GvmRuntime {
         long off = rt.sp[sid];
         long next = off + aligned;
         if (next > rt.stackCapacities[sid]) {
-            throw new RuntimeException("DataStack S" + sid + " overflow (" + next + " > " + rt.stackCapacities[sid] + ")");
+            GvmArena arenaObj = rt.attachedArenas[sid];
+            if (arenaObj != null) {
+                arenaObj.grow(next, rt);
+            } else {
+                throw new RuntimeException("DataStack S" + sid + " overflow (" + next + " > " + rt.stackCapacities[sid] + ")");
+            }
         }
         rt.sp[sid] = next;
         if (next > rt.peak[sid]) {
@@ -430,6 +540,9 @@ public final class GvmRuntime {
         long bLen = bSeg.get(LONG_LE, bOff);
         long total = aLen + bLen;
         long dstOff = bump(sid, 8L + total, rt);
+        // Re-fetch segments after bump() in case arena backing segment grew
+        aSeg = strSeg(aSid, rt);
+        bSeg = strSeg(bSid, rt);
         MemorySegment dstSeg = rt.stacks[sid];
         dstSeg.set(LONG_LE, dstOff, total);
         if (aLen > 0) {

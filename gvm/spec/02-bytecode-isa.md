@@ -68,6 +68,9 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 | `0x35` | `VEC_OPEN_I64` | `arg0: r` | `[ -> ref<r, vec<i64>> ]` | Open growable `vec<i64>` at tip of `r` |
 | `0x60` | `VEC_OPEN_F64` | `arg0: r` | `[ -> ref<r, vec<f64>> ]` | Open growable `vec<f64>` at tip of `r` |
 | `0x36` | `VEC_OPEN_STRUCT` | `arg0: r`, `arg1: sidx` | `[ -> ref<r, vec<S>> ]` | Open growable `vec<S>` at tip of `r` |
+| `0x64` | `VEC_RESUME_I64` | `arg0: r` | `[ ref<r, vec<i64>> -> ]` | Resume tip ownership of an arena-owned `vec<i64>` (traps if not at stack tip) |
+| `0x65` | `VEC_RESUME_F64` | `arg0: r` | `[ ref<r, vec<f64>> -> ]` | Resume tip ownership of an arena-owned `vec<f64>` (traps if not at stack tip) |
+| `0x66` | `VEC_RESUME_STRUCT` | `arg0: r`, `arg1: sidx` | `[ ref<r, vec<S>> -> ]` | Resume tip ownership of an arena-owned `vec<S>` (traps if not at stack tip) |
 | `0x37` | `VEC_PUSH_I64` | `arg0: r` | `[ i64 -> ]` | Bump-append `i64` to open vec on `r`, update `len` |
 | `0x61` | `VEC_PUSH_F64` | `arg0: r` | `[ f64 -> ]` | Bump-append `f64` to open vec on `r`, update `len` |
 | `0x38` | `VEC_PUSH_STRUCT` | `arg0: r`, `arg1: sidx` | `[ ref<_, S> -> ]` | Copy struct bytes inline to tip of `r`, update `len` |

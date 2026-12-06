@@ -1,37 +1,43 @@
 # Mixed Java + `.jless` Sample Project
 
-This sample demonstrates how to mix **zero-GC `.jless` classes** and **standard GC `.java` classes** in the same JVM project, with standard Java packages and gradual file-by-file migration.
+This sample demonstrates how to mix **zero-GC `.jless` classes** and **standard GC `.java` classes** in the same JVM project, featuring:
+* **User-defined monomorphized generics** (`Box<T>`, `Pair<A, B>`, `ListNode<T>`, `MapSlot<K, V>`, and generic static methods)
+* **Automatic Zero-GC Memory Management (`GvmScopeOptimizer` + `GvmManaged`):** Regular Java calls `RBTree.create()` / `HashMap.create(cap)` with **no `GvmArena.open()` or `close()`**; non-escaping locals are scalar-replaced onto pooled zero-GC arenas (`0 B` JVM heap, $O(1)$ teardown), while escaping collections (returned across methods or 300+ live instances in a `List`) stay off-heap on `Arena.ofAuto()`. Explicit `AutoCloseable` `GvmArena` power-user guards are also verified.
+* **Dynamic 32-stack scratch pool** (`ArrayList.partitionTwelveBuckets` growing 12 lists concurrently)
+* **6 CPU & memory benchmarks** comparing `.jless` vs. standard JDK collections on HotSpot OpenJDK 25
 
 ## Layout
 
 ```text
 samples/mixed-java-jless/
-├── build.sh                  # Zero-dependency build & run script (OpenJDK 22+/25)
-├── build.gradle.kts          # Gradle Kotlin DSL build wiring compileJless -> compileJava
+├── build.sh                        # Zero-dependency build & run script (OpenJDK 22+/25)
+├── build.gradle.kts                # Gradle Kotlin DSL build wiring compileJless -> compileJava -> optimizeGvmScopes
 ├── settings.gradle.kts
-├── pom.xml                   # Maven build wiring JlessCompiler into generate-sources
+├── pom.xml                         # Maven build wiring JlessCompiler & GvmScopeOptimizer
 └── src/main/
     ├── jless/com/example/zerogc/
     │   ├── FastStats.jless         # Zero-GC ArrayList, HashMap, String & sealed interface kernel
-    │   ├── ArrayList.jless         # User-defined generics: Box<T>, Pair<A,B>, <T> reverse/wrapFirst
+    │   ├── ArrayList.jless         # User-defined generics (Box<T>, Pair<A,B>, <T> reverse) + 12-stack pool demo
     │   ├── LinkedList.jless        # User-defined generic LinkedList on ListNode<T> arena
-    │   ├── HashMap.jless           # User-defined generic open-addressed HashMap on MapSlot<K,V>
-    │   └── RBTree.jless            # Zero-GC Red-Black Tree (0 B JVM heap alloc)
+    │   ├── HashMap.jless           # User-defined generic open-addressed HashMap on MapSlot<K,V> + GvmArena API
+    │   └── RBTree.jless            # Zero-GC Red-Black Tree + stateful GvmArena create/insert/lookup/verify API
     └── java/com/example/app/
-        └── App.java                # Regular Java app + CPU/memory benchmarks vs. JDK collections
+        └── App.java                # Regular Java app + 6 CPU/memory benchmarks vs. JDK collections
 ```
 
 ## How It Builds
 
-1. **`JlessCompiler`** scans `src/main/jless/` recursively, reads each file's `package` declaration (`com.example.zerogc`), runs the load-time GVM region/lifetime verifier, and emits standard JVM `.class` binaries into `build/classes/com/example/zerogc/*.class`.
-2. `--emit-stubs` optionally writes lightweight `.java` API stubs (`build/generated-stubs/`) for IDE autocomplete and two-phase builds.
+1. **`JlessCompiler`** scans `src/main/jless/` recursively, reads each file's `package` declaration (`com.example.zerogc`), monomorphizes generics, runs `Verifier.verifyModule`, and emits standard JVM `.class` binaries (including `GvmManaged` arena-free factories & instance methods) into `build/classes/com/example/zerogc/*.class`.
+2. `--emit-stubs` writes lightweight `.java` API stubs (`build/generated-stubs/`) for IDE autocomplete and two-phase builds.
 3. **`javac`** compiles `src/main/java/com/example/app/App.java` with `build/classes` on its classpath — no `javac` plugins or patches needed.
-4. **`java`** runs `com.example.app.App` on HotSpot with `gvm.runtime.GvmRuntime` providing off-heap `MemorySegment` Data Stacks.
+4. **`GvmScopeOptimizer`** analyzes compiled `.java` bytecode using JDK 25's `java.lang.classfile` API, automatically scalar-replacing non-escaping `RBTree`/`HashMap` locals onto pooled zero-GC arenas (`0 B` heap) while leaving escaping instances on `Arena.ofAuto()`.
+5. **`java`** runs `com.example.app.App` on HotSpot with `gvm.runtime.{GvmRuntime, GvmArena, GvmManaged}` providing auto-growing off-heap `MemorySegment` Data Stacks.
 
 ## Run Immediately (No Gradle/Maven Required)
 
 ```bash
 ./samples/mixed-java-jless/build.sh
+./samples/mixed-java-jless/build.sh -Xmx128m
 ```
 
 Or with Gradle / Maven (if installed):
