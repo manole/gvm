@@ -598,7 +598,7 @@ public final class JvmClassEmitter {
                 case POP, STORE_LOCAL, JMP_IF_FALSE, VEC_RESUME_I64, VEC_RESUME_F64, VEC_RESUME_STRUCT,
                      VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT,
                      PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR, PRINT_VEC_I64, RET -> pop = 1;
-                case NEG, NOT, FNEG, FSQRT, I64_TO_F64, F64_TO_I64, GET_FIELD, GET_SUBSTRUCT_REF,
+                case NEG, NOT, FNEG, FSQRT, FSIN, FCOS, FABS, I64_TO_F64, F64_TO_I64, GET_FIELD, GET_SUBSTRUCT_REF,
                      VEC_LEN, STR_LEN, MAP_LEN, UNION_PACK, UNION_TAG, UNION_UNPACK -> { pop = 1; push = 1; }
                 case ADD, SUB, MUL, DIV, MOD, EQ, NEQ, LT, LE, GT, GE, AND, OR,
                      FADD, FSUB, FMUL, FDIV, FEQ, FNEQ, FLT, FLE, FGT, FGE,
@@ -1077,6 +1077,9 @@ public final class JvmClassEmitter {
                 case FDIV -> cb.u1(OP_DDIV);
                 case FNEG -> cb.u1(OP_DNEG);
                 case FSQRT -> cb.invokestatic("java/lang/Math", "sqrt", "(D)D");
+                case FSIN -> cb.invokestatic("java/lang/Math", "sin", "(D)D");
+                case FCOS -> cb.invokestatic("java/lang/Math", "cos", "(D)D");
+                case FABS -> cb.invokestatic("java/lang/Math", "abs", "(D)D");
                 case FEQ -> cb.emitCmpToLong(OP_DCMPG, OP_IFEQ);
                 case FNEQ -> cb.emitCmpToLong(OP_DCMPL, OP_IFNE);
                 case FLT -> cb.emitCmpToLong(OP_DCMPG, OP_IFLT);

@@ -1,0 +1,399 @@
+package com.example.scimark;
+
+import java.util.ArrayList;
+
+// NIST SciMark 2.0 / SPECjvm2008 scimark.* benchmark suite in zero-GC .jless:
+// 1. FFT           (1D Radix-2 Cooley-Tukey Forward + Inverse FFT)
+// 2. SOR           (Jacobi Successive Over-Relaxation on NxN grid)
+// 3. MonteCarlo    (Pi integration using exact SciMark Marsaglia lagged-Fibonacci RNG)
+// 4. SparseCompRow (Compressed Sparse Row matrix-vector multiply)
+// 5. LU            (Dense LU factorization with partial pivoting)
+
+public class JLSciMark {
+    static class RngState {
+        long i;
+        long j;
+        double dm1;
+
+        RngState(long i, long j, double dm1) {
+            this.i = i;
+            this.j = j;
+            this.dm1 = dm1;
+        }
+    }
+
+    // Exact NIST SciMark 2.0 Marsaglia lagged-Fibonacci RNG (m[17], MDIG=32, m1=2^31-1, m2=2^16)
+    static ArrayList<Long> initRngTable(long seed) {
+        long m1 = 2147483647;
+        long m2 = 65536;
+        long jseed = seed;
+        if (jseed < 0) jseed = -jseed;
+        if (jseed > m1) jseed = m1;
+        if (jseed % 2 == 0) jseed = jseed - 1;
+        long k0 = 9069 % m2;
+        long k1 = 9069 / m2;
+        long j0 = jseed % m2;
+        long j1 = jseed / m2;
+
+        ArrayList<Long> m = new ArrayList<>();
+        for (long idx = 0; idx < 17; idx++) {
+            jseed = j0 * k0;
+            j1 = (jseed / m2 + j0 * k1 + j1 * k0) % (m2 / 2);
+            j0 = jseed % m2;
+            m.add(j0 + m2 * j1);
+        }
+        return m;
+    }
+
+    static double nextDouble(ArrayList<Long> m, RngState st) {
+        long m1 = 2147483647;
+        long k = m.get(st.i) - m.get(st.j);
+        if (k < 0) k = k + m1;
+        m.set(st.j, k);
+        if (st.i == 0) st.i = 16;
+        else st.i = st.i - 1;
+        if (st.j == 0) st.j = 16;
+        else st.j = st.j - 1;
+        return st.dm1 * (double) k;
+    }
+
+    // =========================================================================
+    // 1. MonteCarlo (Pi integration, exact SciMark 2.0 RNG seed=113)
+    // =========================================================================
+    static double monteCarloKernel(ArrayList<Long> m, long numSamples) {
+        long m1 = 2147483647;
+        double dm1 = 1.0 / (double) m1;
+        long i = 4;
+        long j = 16;
+        long underCurve = 0;
+
+        for (long count = 0; count < numSamples; count++) {
+            long kx = m.get(i) - m.get(j);
+            if (kx < 0) kx = kx + m1;
+            m.set(j, kx);
+            if (i == 0) i = 16; else i = i - 1;
+            if (j == 0) j = 16; else j = j - 1;
+            double x = dm1 * (double) kx;
+
+            long ky = m.get(i) - m.get(j);
+            if (ky < 0) ky = ky + m1;
+            m.set(j, ky);
+            if (i == 0) i = 16; else i = i - 1;
+            if (j == 0) j = 16; else j = j - 1;
+            double y = dm1 * (double) ky;
+
+            if (x * x + y * y <= 1.0) {
+                underCurve++;
+            }
+        }
+        return ((double) underCurve / (double) numSamples) * 4.0;
+    }
+
+    public static double runMonteCarlo(long numSamples) {
+        ArrayList<Long> m = initRngTable(113);
+        return monteCarloKernel(m, numSamples);
+    }
+
+    // =========================================================================
+    // 2. SOR (Jacobi Successive Over-Relaxation on NxN grid)
+    // =========================================================================
+    static double sorKernel(ArrayList<Double> g, long n, double omega, long numIterations) {
+        double omegaOverFour = omega * 0.25;
+        double oneMinusOmega = 1.0 - omega;
+        long mm1 = n - 1;
+        long nm1 = n - 1;
+
+        for (long p = 0; p < numIterations; p++) {
+            for (long i = 1; i < mm1; i++) {
+                long row = i * n;
+                long rowM1 = row - n;
+                long rowP1 = row + n;
+                for (long j = 1; j < nm1; j++) {
+                    double avg = g.get(rowM1 + j) + g.get(rowP1 + j)
+                            + g.get(row + j - 1) + g.get(row + j + 1);
+                    g.set(row + j, omegaOverFour * avg + oneMinusOmega * g.get(row + j));
+                }
+            }
+        }
+        double sum = 0.0;
+        long total = n * n;
+        for (long k = 0; k < total; k++) {
+            sum += g.get(k);
+        }
+        return sum / (double) total;
+    }
+
+    public static double runSOR(long n, long numIterations) {
+        ArrayList<Long> m = initRngTable(101010);
+        RngState st = new RngState(4, 16, 1.0 / 2147483647.0);
+        ArrayList<Double> g = new ArrayList<>();
+        long total = n * n;
+        for (long k = 0; k < total; k++) {
+            g.add(nextDouble(m, st));
+        }
+        return sorKernel(g, n, 1.25, numIterations);
+    }
+
+    // =========================================================================
+    // 3. SparseCompRow (CSR Sparse Matrix-Vector Multiply)
+    // =========================================================================
+    static double sparseKernel(
+            ArrayList<Double> val,
+            ArrayList<Long> col,
+            ArrayList<Long> row,
+            ArrayList<Double> x,
+            ArrayList<Double> y,
+            long n,
+            long numIterations
+    ) {
+        for (long reps = 0; reps < numIterations; reps++) {
+            for (long r = 0; r < n; r++) {
+                double sum = 0.0;
+                long rowR = row.get(r);
+                long rowRp1 = row.get(r + 1);
+                for (long i = rowR; i < rowRp1; i++) {
+                    sum += x.get(col.get(i)) * val.get(i);
+                }
+                y.set(r, sum);
+            }
+        }
+        double check = 0.0;
+        for (long r = 0; r < n; r++) {
+            check += y.get(r);
+        }
+        return check;
+    }
+
+    public static double runSparseMatmult(long n, long nz, long numIterations) {
+        ArrayList<Long> m = initRngTable(101010);
+        RngState st = new RngState(4, 16, 1.0 / 2147483647.0);
+
+        ArrayList<Double> x = new ArrayList<>();
+        ArrayList<Double> y = new ArrayList<>();
+        for (long i = 0; i < n; i++) {
+            x.add(nextDouble(m, st));
+            y.add(0.0);
+        }
+
+        long nr = nz / n;
+        long anz = nr * n;
+        ArrayList<Double> val = new ArrayList<>();
+        for (long i = 0; i < anz; i++) {
+            val.add(nextDouble(m, st));
+        }
+
+        ArrayList<Long> col = new ArrayList<>();
+        ArrayList<Long> row = new ArrayList<>();
+        row.add(0);
+        for (long r = 0; r < n; r++) {
+            long rowr = row.get(r);
+            row.add(rowr + nr);
+            long step = r / nr;
+            if (step < 1) step = 1;
+            for (long i = 0; i < nr; i++) {
+                col.add((i * step) % n);
+            }
+        }
+
+        return sparseKernel(val, col, row, x, y, n, numIterations);
+    }
+
+    // =========================================================================
+    // 4. FFT (1D Radix-2 Cooley-Tukey Forward + Inverse)
+    // =========================================================================
+    static long log2Exact(long n) {
+        long log = 0;
+        long k = 1;
+        while (k < n) {
+            k = k * 2;
+            log++;
+        }
+        return log;
+    }
+
+    static void fftBitreverse(ArrayList<Double> data, long n) {
+        long j = 0;
+        for (long i = 0; i < n - 1; i++) {
+            long ii = i * 2;
+            long jj = j * 2;
+            long k = n / 2;
+            if (i < j) {
+                double tmpReal = data.get(ii);
+                double tmpImag = data.get(ii + 1);
+                data.set(ii, data.get(jj));
+                data.set(ii + 1, data.get(jj + 1));
+                data.set(jj, tmpReal);
+                data.set(jj + 1, tmpImag);
+            }
+            while (k <= j) {
+                j = j - k;
+                k = k / 2;
+            }
+            j = j + k;
+        }
+    }
+
+    static void fftTransformInternal(ArrayList<Double> data, long n, double direction) {
+        long logn = log2Exact(n);
+        fftBitreverse(data, n);
+        double pi = 3.141592653589793;
+        long dual = 1;
+        for (long bit = 0; bit < logn; bit++) {
+            double wReal = 1.0;
+            double wImag = 0.0;
+            double theta = 2.0 * direction * pi / (2.0 * (double) dual);
+            double s = Math.sin(theta);
+            double t = Math.sin(theta / 2.0);
+            double s2 = 2.0 * t * t;
+
+            // a = 0 case
+            for (long b = 0; b < n; b += 2 * dual) {
+                long i = 2 * b;
+                long j = 2 * (b + dual);
+                double wdReal = data.get(j);
+                double wdImag = data.get(j + 1);
+                double diReal = data.get(i);
+                double diImag = data.get(i + 1);
+                data.set(j, diReal - wdReal);
+                data.set(j + 1, diImag - wdImag);
+                data.set(i, diReal + wdReal);
+                data.set(i + 1, diImag + wdImag);
+            }
+
+            // a = 1 .. dual - 1
+            for (long a = 1; a < dual; a++) {
+                double tmpReal = wReal - s * wImag - s2 * wReal;
+                double tmpImag = wImag + s * wReal - s2 * wImag;
+                wReal = tmpReal;
+                wImag = tmpImag;
+
+                for (long b = 0; b < n; b += 2 * dual) {
+                    long i = 2 * (b + a);
+                    long j = 2 * (b + a + dual);
+                    double z1Real = data.get(j);
+                    double z1Imag = data.get(j + 1);
+                    double wdReal = wReal * z1Real - wImag * z1Imag;
+                    double wdImag = wReal * z1Imag + wImag * z1Real;
+                    double diReal = data.get(i);
+                    double diImag = data.get(i + 1);
+                    data.set(j, diReal - wdReal);
+                    data.set(j + 1, diImag - wdImag);
+                    data.set(i, diReal + wdReal);
+                    data.set(i + 1, diImag + wdImag);
+                }
+            }
+            dual = dual * 2;
+        }
+    }
+
+    static double fftCycles(ArrayList<Double> data, ArrayList<Double> orig, long n, long cycles) {
+        long twoN = 2 * n;
+        double norm = 1.0 / (double) n;
+        for (long c = 0; c < cycles; c++) {
+            fftTransformInternal(data, n, -1.0);
+            fftTransformInternal(data, n, 1.0);
+            for (long i = 0; i < twoN; i++) {
+                data.set(i, data.get(i) * norm);
+            }
+        }
+        double diffSq = 0.0;
+        for (long i = 0; i < twoN; i++) {
+            double d = data.get(i) - orig.get(i);
+            diffSq += d * d;
+        }
+        return Math.sqrt(diffSq / (double) twoN);
+    }
+
+    public static double runFFT(long n, long cycles) {
+        ArrayList<Long> m = initRngTable(101010);
+        RngState st = new RngState(4, 16, 1.0 / 2147483647.0);
+        ArrayList<Double> data = new ArrayList<>();
+        ArrayList<Double> orig = new ArrayList<>();
+        long twoN = 2 * n;
+        for (long i = 0; i < twoN; i++) {
+            double v = nextDouble(m, st);
+            data.add(v);
+            orig.add(v);
+        }
+        return fftCycles(data, orig, n, cycles);
+    }
+
+    // =========================================================================
+    // 5. LU (Dense LU Factorization with partial pivoting)
+    // =========================================================================
+    static double luCycles(ArrayList<Double> a, ArrayList<Double> lu, ArrayList<Long> pivot, long n, long cycles) {
+        long total = n * n;
+        for (long c = 0; c < cycles; c++) {
+            // Copy A -> lu
+            for (long k = 0; k < total; k++) {
+                lu.set(k, a.get(k));
+            }
+            // Factorize in-place with partial pivoting
+            for (long j = 0; j < n; j++) {
+                long jp = j;
+                double t = Math.abs(lu.get(j * n + j));
+                for (long i = j + 1; i < n; i++) {
+                    double ab = Math.abs(lu.get(i * n + j));
+                    if (ab > t) {
+                        jp = i;
+                        t = ab;
+                    }
+                }
+                pivot.set(j, jp);
+                if (lu.get(jp * n + j) == 0.0) {
+                    return -1.0;
+                }
+                if (jp != j) {
+                    long rowJ = j * n;
+                    long rowJp = jp * n;
+                    for (long k = 0; k < n; k++) {
+                        double tmp = lu.get(rowJ + k);
+                        lu.set(rowJ + k, lu.get(rowJp + k));
+                        lu.set(rowJp + k, tmp);
+                    }
+                }
+                if (j < n - 1) {
+                    double recp = 1.0 / lu.get(j * n + j);
+                    for (long k = j + 1; k < n; k++) {
+                        long idx = k * n + j;
+                        lu.set(idx, lu.get(idx) * recp);
+                    }
+                }
+                if (j < n - 1) {
+                    long rowJ = j * n;
+                    for (long ii = j + 1; ii < n; ii++) {
+                        long rowIi = ii * n;
+                        double aiiJ = lu.get(rowIi + j);
+                        for (long jj = j + 1; jj < n; jj++) {
+                            long idx = rowIi + jj;
+                            lu.set(idx, lu.get(idx) - aiiJ * lu.get(rowJ + jj));
+                        }
+                    }
+                }
+            }
+        }
+        double sum = 0.0;
+        for (long k = 0; k < total; k++) {
+            sum += Math.abs(lu.get(k));
+        }
+        return sum / (double) total;
+    }
+
+    public static double runLU(long n, long cycles) {
+        ArrayList<Long> m = initRngTable(101010);
+        RngState st = new RngState(4, 16, 1.0 / 2147483647.0);
+        ArrayList<Double> a = new ArrayList<>();
+        ArrayList<Double> lu = new ArrayList<>();
+        ArrayList<Long> pivot = new ArrayList<>();
+        long total = n * n;
+        for (long k = 0; k < total; k++) {
+            double v = nextDouble(m, st);
+            a.add(v);
+            lu.add(0.0);
+        }
+        for (long i = 0; i < n; i++) {
+            pivot.add(0);
+        }
+        return luCycles(a, lu, pivot, n, cycles);
+    }
+}

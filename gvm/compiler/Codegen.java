@@ -1410,15 +1410,21 @@ public final class Codegen {
                 return ValueType.voidType();
             }
 
-            // Math.sqrt(double)
+            // Math.sqrt / Math.sin / Math.cos / Math.abs (double)
             if (expr.target() instanceof IdentExpr id
                     && id.name().equals("Math")
-                    && expr.method().equals("sqrt")
-                    && expr.args().size() == 1) {
+                    && expr.args().size() == 1
+                    && (expr.method().equals("sqrt") || expr.method().equals("sin")
+                        || expr.method().equals("cos") || expr.method().equals("abs"))) {
                 ValueType vt = compileExpr(expr.args().get(0), -1, avoid);
                 if (vt.kind() == TypeKind.I64) emit(Op.I64_TO_F64);
-                else if (vt.kind() != TypeKind.F64) throw new CompileException("Line " + expr.line() + ": Math.sqrt expects numeric argument");
-                emit(Op.FSQRT);
+                else if (vt.kind() != TypeKind.F64) throw new CompileException("Line " + expr.line() + ": Math." + expr.method() + " expects numeric argument");
+                switch (expr.method()) {
+                    case "sqrt" -> emit(Op.FSQRT);
+                    case "sin" -> emit(Op.FSIN);
+                    case "cos" -> emit(Op.FCOS);
+                    case "abs" -> emit(Op.FABS);
+                }
                 return ValueType.f64();
             }
 

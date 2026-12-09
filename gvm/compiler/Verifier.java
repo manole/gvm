@@ -275,7 +275,7 @@ public final class Verifier {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
                 stack.add(new AbstractVal(ValueType.f64(), 0));
             }
-            case FNEG, FSQRT -> {
+            case FNEG, FSQRT, FSIN, FCOS, FABS -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
                 stack.add(new AbstractVal(ValueType.f64(), 0));
             }

@@ -1,0 +1,643 @@
+package com.example.orderbook;
+
+import java.util.ArrayList;
+
+// Zero-GC L3 Price-Time Priority (FIFO) Limit Order Book in .jless.
+// Single off-heap GvmArena backing a flat array of 64-byte (1 cache line) BookSlots:
+// - Slot 0: Book header (bidRoot, askRoot, bestBidNode, bestAskNode, freeHead, hashCap, restingOrders, tradeCount)
+// - Slot 1: Stats header (filledVolume, notionalValue, cancelledOrders, hashMask)
+// - Slots [2 .. 2 + hashCap - 1]: O(1) open-addressed orderId -> orderSlot index (Knuth backward-shift delete, 0 tombstones)
+// - Slots [2 + hashCap ..]: Unified pool of RB-Tree PriceLevel nodes & FIFO doubly-linked Order nodes (O(1) free-list reuse)
+//
+// Idiomatic Java API (no open/close/root):
+//   JLLimitOrderBook book = JLLimitOrderBook.create(65536);
+//   book.placeOrder(side, orderId, price, qty);
+//   book.cancelOrder(orderId);
+
+public class JLLimitOrderBook {
+    static class BookSlot {
+        long f0;
+        long f1;
+        long f2;
+        long f3;
+        long f4;
+        long f5;
+        long f6;
+        long f7;
+
+        BookSlot(long f0, long f1, long f2, long f3, long f4, long f5, long f6, long f7) {
+            this.f0 = f0;
+            this.f1 = f1;
+            this.f2 = f2;
+            this.f3 = f3;
+            this.f4 = f4;
+            this.f5 = f5;
+            this.f6 = f6;
+            this.f7 = f7;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Slot Pool Allocation & O(1) Free-List Recycling
+    // -------------------------------------------------------------------------
+    static long allocSlot(GvmArena arena, ArrayList<BookSlot> slots) {
+        BookSlot hdr = slots.get(0);
+        long freeIdx = hdr.f4;
+        if (freeIdx >= 0) {
+            BookSlot recycled = slots.get(freeIdx);
+            hdr.f4 = recycled.f6;
+            recycled.f0 = 0;
+            recycled.f1 = 0;
+            recycled.f2 = 0;
+            recycled.f3 = 0;
+            recycled.f4 = 0;
+            recycled.f5 = 0;
+            recycled.f6 = 0;
+            recycled.f7 = 0;
+            return freeIdx;
+        }
+        long idx = slots.size();
+        slots.add(new BookSlot(0, 0, 0, 0, 0, 0, 0, 0));
+        return idx;
+    }
+
+    static void freeSlot(ArrayList<BookSlot> slots, long idx) {
+        BookSlot hdr = slots.get(0);
+        BookSlot s = slots.get(idx);
+        s.f6 = hdr.f4;
+        hdr.f4 = idx;
+    }
+
+    // -------------------------------------------------------------------------
+    // O(1) Order-ID Hash Index (Slots [2 .. 2 + hashCap - 1], Knuth Alg R delete)
+    // -------------------------------------------------------------------------
+    static long hashBucket(long orderId, long hashMask) {
+        long h = (orderId * 1000003L + 97L) % (hashMask + 1);
+        if (h < 0) h = -h;
+        return h;
+    }
+
+    static void idMapPut(ArrayList<BookSlot> slots, long orderId, long orderIdx) {
+        long cap = slots.get(0).f5;
+        long mask = slots.get(1).f3;
+        long pos = hashBucket(orderId, mask);
+        for (long probe = 0; probe < cap; probe++) {
+            BookSlot e = slots.get(2 + pos);
+            if (e.f0 == 0 || e.f1 == orderId) {
+                e.f0 = 1;
+                e.f1 = orderId;
+                e.f2 = orderIdx;
+                return;
+            }
+            pos = pos + 1;
+            if (pos == cap) pos = 0;
+        }
+    }
+
+    static long idMapGet(ArrayList<BookSlot> slots, long orderId) {
+        long cap = slots.get(0).f5;
+        long mask = slots.get(1).f3;
+        long pos = hashBucket(orderId, mask);
+        for (long probe = 0; probe < cap; probe++) {
+            BookSlot e = slots.get(2 + pos);
+            if (e.f0 == 0) return -1;
+            if (e.f1 == orderId) return e.f2;
+            pos = pos + 1;
+            if (pos == cap) pos = 0;
+        }
+        return -1;
+    }
+
+    static void idMapRemove(ArrayList<BookSlot> slots, long orderId) {
+        long cap = slots.get(0).f5;
+        long mask = slots.get(1).f3;
+        long pos = hashBucket(orderId, mask);
+        for (long probe = 0; probe < cap; probe++) {
+            BookSlot e = slots.get(2 + pos);
+            if (e.f0 == 0) return;
+            if (e.f1 == orderId) {
+                long hole = pos;
+                long cur = pos + 1;
+                if (cur == cap) cur = 0;
+                for (long step = 0; step < cap; step++) {
+                    BookSlot cs = slots.get(2 + cur);
+                    if (cs.f0 == 0) {
+                        BookSlot hs = slots.get(2 + hole);
+                        hs.f0 = 0;
+                        hs.f1 = 0;
+                        hs.f2 = -1;
+                        return;
+                    }
+                    long ideal = hashBucket(cs.f1, mask);
+                    long distCur = cur - ideal;
+                    if (distCur < 0) distCur += cap;
+                    long distHole = hole - ideal;
+                    if (distHole < 0) distHole += cap;
+                    if (distHole < distCur) {
+                        BookSlot hs = slots.get(2 + hole);
+                        hs.f0 = 1;
+                        hs.f1 = cs.f1;
+                        hs.f2 = cs.f2;
+                        hole = cur;
+                    }
+                    cur = cur + 1;
+                    if (cur == cap) cur = 0;
+                }
+                return;
+            }
+            pos = pos + 1;
+            if (pos == cap) pos = 0;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Red-Black Tree for Price Levels (f0=price, f1=totalQty, f2=color,
+    // f3=left, f4=right, f5=parent, f6=headOrder, f7=tailOrder)
+    // -------------------------------------------------------------------------
+    static boolean isRed(ArrayList<BookSlot> slots, long idx) {
+        if (idx < 0) return false;
+        return slots.get(idx).f2 == 1;
+    }
+
+    static long treeMin(ArrayList<BookSlot> slots, long x) {
+        if (x < 0) return -1;
+        long cur = x;
+        while (slots.get(cur).f3 >= 0) {
+            cur = slots.get(cur).f3;
+        }
+        return cur;
+    }
+
+    static long treeMax(ArrayList<BookSlot> slots, long x) {
+        if (x < 0) return -1;
+        long cur = x;
+        while (slots.get(cur).f4 >= 0) {
+            cur = slots.get(cur).f4;
+        }
+        return cur;
+    }
+
+    static long rotateLeft(ArrayList<BookSlot> slots, long root, long x) {
+        BookSlot xn = slots.get(x);
+        long y = xn.f4;
+        BookSlot yn = slots.get(y);
+        long yLeft = yn.f3;
+        xn.f4 = yLeft;
+        if (yLeft >= 0) {
+            slots.get(yLeft).f5 = x;
+        }
+        long xParent = xn.f5;
+        yn.f5 = xParent;
+        if (xParent < 0) {
+            root = y;
+        } else {
+            BookSlot xp = slots.get(xParent);
+            if (x == xp.f3) xp.f3 = y;
+            else xp.f4 = y;
+        }
+        yn.f3 = x;
+        xn.f5 = y;
+        return root;
+    }
+
+    static long rotateRight(ArrayList<BookSlot> slots, long root, long y) {
+        BookSlot yn = slots.get(y);
+        long x = yn.f3;
+        BookSlot xn = slots.get(x);
+        long xRight = xn.f4;
+        yn.f3 = xRight;
+        if (xRight >= 0) {
+            slots.get(xRight).f5 = y;
+        }
+        long yParent = yn.f5;
+        xn.f5 = yParent;
+        if (yParent < 0) {
+            root = x;
+        } else {
+            BookSlot yp = slots.get(yParent);
+            if (y == yp.f3) yp.f3 = x;
+            else yp.f4 = x;
+        }
+        xn.f4 = y;
+        yn.f5 = x;
+        return root;
+    }
+
+    static long insertFixup(ArrayList<BookSlot> slots, long root, long z) {
+        while (z != root && isRed(slots, slots.get(z).f5)) {
+            long p = slots.get(z).f5;
+            long gp = slots.get(p).f5;
+            if (gp < 0) break;
+            if (p == slots.get(gp).f3) {
+                long u = slots.get(gp).f4;
+                if (isRed(slots, u)) {
+                    slots.get(p).f2 = 0;
+                    slots.get(u).f2 = 0;
+                    slots.get(gp).f2 = 1;
+                    z = gp;
+                } else {
+                    if (z == slots.get(p).f4) {
+                        z = p;
+                        root = rotateLeft(slots, root, z);
+                        p = slots.get(z).f5;
+                        gp = slots.get(p).f5;
+                    }
+                    slots.get(p).f2 = 0;
+                    slots.get(gp).f2 = 1;
+                    root = rotateRight(slots, root, gp);
+                }
+            } else {
+                long u = slots.get(gp).f3;
+                if (isRed(slots, u)) {
+                    slots.get(p).f2 = 0;
+                    slots.get(u).f2 = 0;
+                    slots.get(gp).f2 = 1;
+                    z = gp;
+                } else {
+                    if (z == slots.get(p).f3) {
+                        z = p;
+                        root = rotateRight(slots, root, z);
+                        p = slots.get(z).f5;
+                        gp = slots.get(p).f5;
+                    }
+                    slots.get(p).f2 = 0;
+                    slots.get(gp).f2 = 1;
+                    root = rotateLeft(slots, root, gp);
+                }
+            }
+        }
+        slots.get(root).f2 = 0;
+        return root;
+    }
+
+    static long rbTransplant(ArrayList<BookSlot> slots, long root, long u, long v) {
+        long up = slots.get(u).f5;
+        if (up < 0) {
+            root = v;
+        } else if (u == slots.get(up).f3) {
+            slots.get(up).f3 = v;
+        } else {
+            slots.get(up).f4 = v;
+        }
+        if (v >= 0) {
+            slots.get(v).f5 = up;
+        }
+        return root;
+    }
+
+    static long deleteFixup(ArrayList<BookSlot> slots, long root, long x, long xParent) {
+        while (x != root && !isRed(slots, x)) {
+            if (xParent < 0) break;
+            if (x == slots.get(xParent).f3) {
+                long w = slots.get(xParent).f4;
+                if (isRed(slots, w)) {
+                    slots.get(w).f2 = 0;
+                    slots.get(xParent).f2 = 1;
+                    root = rotateLeft(slots, root, xParent);
+                    w = slots.get(xParent).f4;
+                }
+                if (w < 0) {
+                    x = xParent;
+                    xParent = slots.get(x).f5;
+                } else if (!isRed(slots, slots.get(w).f3) && !isRed(slots, slots.get(w).f4)) {
+                    slots.get(w).f2 = 1;
+                    x = xParent;
+                    xParent = slots.get(x).f5;
+                } else {
+                    if (!isRed(slots, slots.get(w).f4)) {
+                        long wl = slots.get(w).f3;
+                        if (wl >= 0) slots.get(wl).f2 = 0;
+                        slots.get(w).f2 = 1;
+                        root = rotateRight(slots, root, w);
+                        w = slots.get(xParent).f4;
+                    }
+                    if (w >= 0) {
+                        slots.get(w).f2 = slots.get(xParent).f2;
+                        long wr = slots.get(w).f4;
+                        if (wr >= 0) slots.get(wr).f2 = 0;
+                    }
+                    slots.get(xParent).f2 = 0;
+                    root = rotateLeft(slots, root, xParent);
+                    x = root;
+                    xParent = -1;
+                }
+            } else {
+                long w = slots.get(xParent).f3;
+                if (isRed(slots, w)) {
+                    slots.get(w).f2 = 0;
+                    slots.get(xParent).f2 = 1;
+                    root = rotateRight(slots, root, xParent);
+                    w = slots.get(xParent).f3;
+                }
+                if (w < 0) {
+                    x = xParent;
+                    xParent = slots.get(x).f5;
+                } else if (!isRed(slots, slots.get(w).f4) && !isRed(slots, slots.get(w).f3)) {
+                    slots.get(w).f2 = 1;
+                    x = xParent;
+                    xParent = slots.get(x).f5;
+                } else {
+                    if (!isRed(slots, slots.get(w).f3)) {
+                        long wr = slots.get(w).f4;
+                        if (wr >= 0) slots.get(wr).f2 = 0;
+                        slots.get(w).f2 = 1;
+                        root = rotateLeft(slots, root, w);
+                        w = slots.get(xParent).f3;
+                    }
+                    if (w >= 0) {
+                        slots.get(w).f2 = slots.get(xParent).f2;
+                        long wl = slots.get(w).f3;
+                        if (wl >= 0) slots.get(wl).f2 = 0;
+                    }
+                    slots.get(xParent).f2 = 0;
+                    root = rotateRight(slots, root, xParent);
+                    x = root;
+                    xParent = -1;
+                }
+            }
+        }
+        if (x >= 0) slots.get(x).f2 = 0;
+        return root;
+    }
+
+    static void deletePriceLevel(ArrayList<BookSlot> slots, long side, long z) {
+        BookSlot hdr = slots.get(0);
+        long root = hdr.f0;
+        if (side == 1) root = hdr.f1;
+
+        BookSlot zn = slots.get(z);
+        long y = z;
+        long yOrigColor = zn.f2;
+        long x = -1;
+        long xParent = -1;
+
+        if (zn.f3 < 0) {
+            x = zn.f4;
+            xParent = zn.f5;
+            root = rbTransplant(slots, root, z, x);
+        } else if (zn.f4 < 0) {
+            x = zn.f3;
+            xParent = zn.f5;
+            root = rbTransplant(slots, root, z, x);
+        } else {
+            y = treeMin(slots, zn.f4);
+            BookSlot yn = slots.get(y);
+            yOrigColor = yn.f2;
+            x = yn.f4;
+            if (yn.f5 == z) {
+                xParent = y;
+            } else {
+                xParent = yn.f5;
+                root = rbTransplant(slots, root, y, x);
+                yn.f4 = zn.f4;
+                if (yn.f4 >= 0) slots.get(yn.f4).f5 = y;
+            }
+            root = rbTransplant(slots, root, z, y);
+            yn.f3 = zn.f3;
+            if (yn.f3 >= 0) slots.get(yn.f3).f5 = y;
+            yn.f2 = zn.f2;
+        }
+
+        if (yOrigColor == 0 && root >= 0) {
+            root = deleteFixup(slots, root, x, xParent);
+        }
+        freeSlot(slots, z);
+
+        if (side == 0) {
+            hdr.f0 = root;
+            if (hdr.f2 == z) hdr.f2 = treeMax(slots, root);
+        } else {
+            hdr.f1 = root;
+            if (hdr.f3 == z) hdr.f3 = treeMin(slots, root);
+        }
+    }
+
+    static long findOrCreateLevel(GvmArena arena, ArrayList<BookSlot> slots, long side, long price) {
+        BookSlot hdr = slots.get(0);
+        long root = hdr.f0;
+        if (side == 1) root = hdr.f1;
+
+        long y = -1;
+        long cur = root;
+        while (cur >= 0) {
+            BookSlot cn = slots.get(cur);
+            if (price == cn.f0) return cur;
+            y = cur;
+            if (price < cn.f0) cur = cn.f3;
+            else cur = cn.f4;
+        }
+
+        long z = allocSlot(slots);
+        BookSlot zn = slots.get(z);
+        zn.f0 = price;
+        zn.f1 = 0;
+        zn.f2 = 1; // RED
+        zn.f3 = -1;
+        zn.f4 = -1;
+        zn.f5 = y;
+        zn.f6 = -1;
+        zn.f7 = -1;
+
+        if (y < 0) {
+            root = z;
+        } else if (price < slots.get(y).f0) {
+            slots.get(y).f3 = z;
+        } else {
+            slots.get(y).f4 = z;
+        }
+        root = insertFixup(slots, root, z);
+
+        BookSlot hdr2 = slots.get(0);
+        if (side == 0) {
+            hdr2.f0 = root;
+            if (hdr2.f2 < 0 || price > slots.get(hdr2.f2).f0) hdr2.f2 = z;
+        } else {
+            hdr2.f1 = root;
+            if (hdr2.f3 < 0 || price < slots.get(hdr2.f3).f0) hdr2.f3 = z;
+        }
+        return z;
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Stateful GvmManaged Limit Order Book API
+    // -------------------------------------------------------------------------
+    public static ArrayList<BookSlot> create(GvmArena arena, long requestedHashCap) {
+        long cap = 1024;
+        while (cap < requestedHashCap) {
+            cap = cap * 2;
+        }
+        ArrayList<BookSlot> slots = new ArrayList<>(arena);
+        // Slot 0: Header
+        slots.add(new BookSlot(-1, -1, -1, -1, -1, cap, 0, 0));
+        // Slot 1: Stats
+        slots.add(new BookSlot(0, 0, 0, cap - 1, 0, 0, 0, 0));
+        // Slots 2 .. 2+cap-1: Order-ID Hash Table
+        for (long i = 0; i < cap; i++) {
+            slots.add(new BookSlot(0, 0, -1, 0, 0, 0, 0, 0));
+        }
+        return slots;
+    }
+
+    // Places a limit order (side: 0=BUY, 1=SELL). Matches aggressively in Price-Time (FIFO) priority,
+    // then rests any remaining quantity on the book. Returns total quantity filled immediately.
+    public static long placeOrder(
+            GvmArena arena,
+            ArrayList<BookSlot> slots,
+            long side,
+            long orderId,
+            long price,
+            long qty
+    ) {
+        long remaining = qty;
+        long totalFilled = 0;
+
+        // 1. Aggressive matching against opposite side
+        while (remaining > 0) {
+            BookSlot hdr = slots.get(0);
+            long oppLevelIdx = hdr.f3; // bestAsk for BUY
+            if (side == 1) oppLevelIdx = hdr.f2; // bestBid for SELL
+            if (oppLevelIdx < 0) break;
+
+            BookSlot lvl = slots.get(oppLevelIdx);
+            long oppPrice = lvl.f0;
+            if (side == 0 && oppPrice > price) break;
+            if (side == 1 && oppPrice < price) break;
+
+            // Match FIFO orders at oppLevelIdx
+            long restingIdx = lvl.f6; // headOrder
+            while (remaining > 0 && restingIdx >= 0) {
+                BookSlot ro = slots.get(restingIdx);
+                long restingQty = ro.f3;
+                long fill = remaining;
+                if (restingQty < fill) fill = restingQty;
+
+                remaining -= fill;
+                totalFilled += fill;
+                ro.f3 = restingQty - fill;
+                lvl.f1 = lvl.f1 - fill;
+
+                BookSlot stats = slots.get(1);
+                hdr.f7 = hdr.f7 + 1;
+                stats.f0 = stats.f0 + fill;
+                stats.f1 = stats.f1 + fill * oppPrice;
+
+                if (ro.f3 == 0) {
+                    long nextOrd = ro.f6;
+                    lvl.f6 = nextOrd;
+                    if (nextOrd >= 0) {
+                        slots.get(nextOrd).f5 = -1;
+                    } else {
+                        lvl.f7 = -1;
+                    }
+                    hdr.f6 = hdr.f6 - 1;
+                    idMapRemove(slots, ro.f0);
+                    freeSlot(slots, restingIdx);
+                    restingIdx = nextOrd;
+                }
+            }
+
+            // If price level is now empty, remove from opposite RB-Tree
+            if (lvl.f6 < 0) {
+                long oppSide = 1;
+                if (side == 1) oppSide = 0;
+                deletePriceLevel(slots, oppSide, oppLevelIdx);
+            }
+        }
+
+        // 2. Rest any remaining quantity on our side
+        if (remaining > 0) {
+            long lvlIdx = findOrCreateLevel(slots, side, price);
+            long ordIdx = allocSlot(slots);
+            BookSlot lvl = slots.get(lvlIdx);
+            BookSlot ord = slots.get(ordIdx);
+            long oldTail = lvl.f7;
+
+            ord.f0 = orderId;
+            ord.f1 = side;
+            ord.f2 = price;
+            ord.f3 = remaining;
+            ord.f4 = lvlIdx;
+            ord.f5 = oldTail;
+            ord.f6 = -1;
+
+            if (oldTail >= 0) {
+                slots.get(oldTail).f6 = ordIdx;
+            } else {
+                lvl.f6 = ordIdx;
+            }
+            lvl.f7 = ordIdx;
+            lvl.f1 = lvl.f1 + remaining;
+
+            BookSlot hdr = slots.get(0);
+            hdr.f6 = hdr.f6 + 1;
+            idMapPut(slots, orderId, ordIdx);
+        }
+
+        return totalFilled;
+    }
+
+    // O(1) cancel by orderId. Returns true if found and cancelled.
+    public static boolean cancelOrder(GvmArena arena, ArrayList<BookSlot> slots, long orderId) {
+        long ordIdx = idMapGet(slots, orderId);
+        if (ordIdx < 0) return false;
+
+        BookSlot ord = slots.get(ordIdx);
+        long side = ord.f1;
+        long qty = ord.f3;
+        long lvlIdx = ord.f4;
+        long prev = ord.f5;
+        long next = ord.f6;
+
+        BookSlot lvl = slots.get(lvlIdx);
+        if (prev >= 0) slots.get(prev).f6 = next;
+        else lvl.f6 = next;
+        if (next >= 0) slots.get(next).f5 = prev;
+        else lvl.f7 = prev;
+        lvl.f1 = lvl.f1 - qty;
+
+        idMapRemove(slots, orderId);
+        freeSlot(slots, ordIdx);
+
+        BookSlot hdr = slots.get(0);
+        hdr.f6 = hdr.f6 - 1;
+        BookSlot stats = slots.get(1);
+        stats.f2 = stats.f2 + 1;
+
+        if (lvl.f6 < 0) {
+            deletePriceLevel(slots, side, lvlIdx);
+        }
+        return true;
+    }
+
+    public static long bestBid(GvmArena arena, ArrayList<BookSlot> slots) {
+        long idx = slots.get(0).f2;
+        if (idx < 0) return -1;
+        return slots.get(idx).f0;
+    }
+
+    public static long bestAsk(GvmArena arena, ArrayList<BookSlot> slots) {
+        long idx = slots.get(0).f3;
+        if (idx < 0) return -1;
+        return slots.get(idx).f0;
+    }
+
+    public static long restingOrders(GvmArena arena, ArrayList<BookSlot> slots) {
+        return slots.get(0).f6;
+    }
+
+    public static long tradeCount(GvmArena arena, ArrayList<BookSlot> slots) {
+        return slots.get(0).f7;
+    }
+
+    public static long filledVolume(GvmArena arena, ArrayList<BookSlot> slots) {
+        return slots.get(1).f0;
+    }
+
+    public static long notionalValue(GvmArena arena, ArrayList<BookSlot> slots) {
+        return slots.get(1).f1;
+    }
+
+    public static long cancelledOrders(GvmArena arena, ArrayList<BookSlot> slots) {
+        return slots.get(1).f2;
+    }
+}

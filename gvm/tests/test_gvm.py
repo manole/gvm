@@ -932,6 +932,70 @@ class TestGVM(unittest.TestCase):
             self.assertIn("CLBG n-body(1,000) energy     : -0.169075164 -> -0.169087605 (exact CLBG reference match)", run.stdout)
             self.assertIn(".jless Heap = 0 B", run.stdout)
 
+    def test_scimark_benchmark_sample(self) -> None:
+        scimark_dir = ROOT / "samples" / "scimark"
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(
+                ["java", "-cp", self.compiler_cp, "gvm.compiler.JlessCompiler", str(scimark_dir / "src" / "main" / "jless"), "-d", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    "java", "-m", "jdk.compiler/com.sun.tools.javac.Main",
+                    "-d", tmp, "-cp", f"{tmp}:{self.compiler_cp}",
+                    str(scimark_dir / "src" / "main" / "java" / "com" / "example" / "scimark" / "SciMarkRunner.java"),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            run = subprocess.run(
+                ["java", "-cp", f"{tmp}:{self.compiler_cp}", "com.example.scimark.SciMarkRunner", "--quick"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Checksums: ALL EXACT MATCH", run.stdout)
+            self.assertIn("(0 GCs)", run.stdout)
+            self.assertIn("final off-heap = 0 B", run.stdout)
+
+    def test_limit_order_book_sample(self) -> None:
+        ob_dir = ROOT / "samples" / "orderbook"
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(
+                ["java", "-cp", self.compiler_cp, "gvm.compiler.JlessCompiler", str(ob_dir / "src" / "main" / "jless"), "-d", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    "java", "-m", "jdk.compiler/com.sun.tools.javac.Main",
+                    "-d", tmp, "-cp", f"{tmp}:{self.compiler_cp}",
+                    str(ob_dir / "src" / "main" / "java" / "com" / "example" / "orderbook" / "OrderBookRunner.java"),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            opt = subprocess.run(
+                ["java", "-cp", f"{tmp}:{self.compiler_cp}", "gvm.compiler.GvmScopeOptimizer", tmp, self.compiler_cp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("OrderBookRunner.runJlessSession: local JLLimitOrderBook -> scalar-replaced + pooled zero-GC arena (0 B heap) [@ZeroGc verified]", opt.stdout)
+            run = subprocess.run(
+                ["java", "-cp", f"{tmp}:{self.compiler_cp}", "com.example.orderbook.OrderBookRunner", "50000", "2", "20000"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Verified exact 7-way book match (50000 events):", run.stdout)
+            self.assertIn("final off-heap = 0 B", run.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

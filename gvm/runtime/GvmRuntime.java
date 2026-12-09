@@ -54,6 +54,7 @@ public final class GvmRuntime {
     private int autoBindDepth;
     public long bumpAllocs;
     public long resets;
+    private long retiredPeakBytes;
 
     public GvmRuntime() {
         this(DEFAULT_STACK_BYTES);
@@ -135,6 +136,10 @@ public final class GvmRuntime {
     }
 
     void detachArena(int sid) {
+        long p = Math.max(peak[sid], sp[sid]);
+        if (p > retiredPeakBytes) {
+            retiredPeakBytes = p;
+        }
         arenaSlotUsed[sid] = false;
         attachedArenas[sid] = null;
         stacks[sid] = null;
@@ -230,6 +235,7 @@ public final class GvmRuntime {
     public void resetStats() {
         this.bumpAllocs = 0;
         this.resets = 0;
+        this.retiredPeakBytes = 0;
         for (int i = 0; i < MAX_DATA_STACKS; i++) {
             this.peak[i] = this.sp[i];
         }
@@ -240,7 +246,7 @@ public final class GvmRuntime {
         for (int i = 0; i < MAX_DATA_STACKS; i++) {
             sum += Math.max(peak[i], sp[i]);
         }
-        return sum;
+        return Math.max(sum, retiredPeakBytes);
     }
 
     public long totalFinalBytes() {
