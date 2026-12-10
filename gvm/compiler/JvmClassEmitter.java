@@ -46,6 +46,7 @@ public final class JvmClassEmitter {
     private static final int OP_DSTORE = 0x39;
     private static final int OP_ASTORE = 0x3A;
     private static final int OP_LASTORE = 0x50;
+    private static final int OP_POP = 0x57;
     private static final int OP_POP2 = 0x58;
     private static final int OP_DUP = 0x59;
     private static final int OP_DUP2 = 0x5C;
@@ -53,20 +54,38 @@ public final class JvmClassEmitter {
     private static final int OP_IADD = 0x60;
     private static final int OP_LADD = 0x61;
     private static final int OP_DADD = 0x63;
+    private static final int OP_ISUB = 0x64;
     private static final int OP_LSUB = 0x65;
     private static final int OP_DSUB = 0x67;
+    private static final int OP_IMUL = 0x68;
     private static final int OP_LMUL = 0x69;
     private static final int OP_DMUL = 0x6B;
+    private static final int OP_IDIV = 0x6C;
     private static final int OP_LDIV = 0x6D;
     private static final int OP_DDIV = 0x6F;
+    private static final int OP_IREM = 0x70;
     private static final int OP_LREM = 0x71;
+    private static final int OP_INEG = 0x74;
     private static final int OP_LNEG = 0x75;
     private static final int OP_DNEG = 0x77;
+    private static final int OP_ISHL = 0x78;
+    private static final int OP_LSHL = 0x79;
+    private static final int OP_ISHR = 0x7A;
+    private static final int OP_LSHR = 0x7B;
+    private static final int OP_IUSHR = 0x7C;
+    private static final int OP_LUSHR = 0x7D;
+    private static final int OP_IAND = 0x7E;
     private static final int OP_LAND = 0x7F;
+    private static final int OP_IOR = 0x80;
     private static final int OP_LOR = 0x81;
+    private static final int OP_IXOR = 0x82;
+    private static final int OP_LXOR = 0x83;
+    private static final int OP_IINC = 0x84;
     private static final int OP_I2L = 0x85;
+    private static final int OP_I2D = 0x87;
     private static final int OP_L2I = 0x88;
     private static final int OP_L2D = 0x8A;
+    private static final int OP_D2I = 0x8E;
     private static final int OP_D2L = 0x8F;
     private static final int OP_LCMP = 0x94;
     private static final int OP_DCMPL = 0x97;
@@ -77,6 +96,12 @@ public final class JvmClassEmitter {
     private static final int OP_IFGE = 0x9C;
     private static final int OP_IFGT = 0x9D;
     private static final int OP_IFLE = 0x9E;
+    private static final int OP_IF_ICMPEQ = 0x9F;
+    private static final int OP_IF_ICMPNE = 0xA0;
+    private static final int OP_IF_ICMPLT = 0xA1;
+    private static final int OP_IF_ICMPGE = 0xA2;
+    private static final int OP_IF_ICMPGT = 0xA3;
+    private static final int OP_IF_ICMPLE = 0xA4;
     private static final int OP_GOTO = 0xA7;
     private static final int OP_IRETURN = 0xAC;
     private static final int OP_LRETURN = 0xAD;
@@ -297,6 +322,15 @@ public final class JvmClassEmitter {
             u1(OP_LCONST_1);
         }
 
+        void emitIntCmpToLong(int ifIcmpOp) {
+            u1(ifIcmpOp);
+            i2(7);
+            u1(OP_LCONST_0);
+            u1(OP_GOTO);
+            i2(4);
+            u1(OP_LCONST_1);
+        }
+
         byte[] toBytes() { return Arrays.copyOf(data, len); }
     }
 
@@ -315,6 +349,14 @@ public final class JvmClassEmitter {
     private final List<MethodRec> methods = new ArrayList<>();
     private boolean hasManagedObjectApi = false;
     private boolean[] fnAllocates;
+    private List<Map<Integer, FrameState>> allFnStates;
+    private List<Map<Integer, int[]>> allFnParamSrc;
+    private boolean[][] allFnRegionAccessed;
+    private List<List<Integer>> allFnAccessedRegionList;
+    private List<List<Integer>> allFnHoistedVecParams;
+    private boolean[] fnHasFastAbi;
+    private String[] fnFastName;
+    private String[] fnFastDesc;
 
     public JvmClassEmitter(Module module, String className) {
         this.module = module;
@@ -337,8 +379,13 @@ public final class JvmClassEmitter {
 
     private static String gvmJvmType(ValueType vt) {
         if (vt.kind() == TypeKind.VOID) return "V";
+        if (vt.kind() == TypeKind.I32) return "I";
         if (vt.kind() == TypeKind.F64) return "D";
         return "J";
+    }
+
+    private static int gvmJvmSlotSize(ValueType vt) {
+        return vt.kind() == TypeKind.I32 ? 1 : 2;
     }
 
     private static String internalFnDesc(FunctionDef fn) {
@@ -352,6 +399,7 @@ public final class JvmClassEmitter {
     }
 
     private static String bridgeParamDesc(ValueType vt) {
+        if (vt.kind() == TypeKind.I32) return "I";
         if (vt.kind() == TypeKind.I64) return "J";
         if (vt.kind() == TypeKind.F64) return "D";
         if (vt.kind() == TypeKind.BOOL) return "Z";
@@ -408,9 +456,177 @@ public final class JvmClassEmitter {
         } while (changed);
     }
 
+    private void computeFastAbis() {
+        int n = module.functions.size();
+        allFnStates = new ArrayList<>(n);
+        allFnParamSrc = new ArrayList<>(n);
+        allFnRegionAccessed = new boolean[n][];
+        allFnAccessedRegionList = new ArrayList<>(n);
+        allFnHoistedVecParams = new ArrayList<>(n);
+        fnHasFastAbi = new boolean[n];
+        fnFastName = new String[n];
+        fnFastDesc = new String[n];
+
+        boolean[][] paramNeverStored = new boolean[n][];
+        for (int i = 0; i < n; i++) {
+            FunctionDef fn = module.functions.get(i);
+            Map<Integer, FrameState> states = Verifier.analyzeFunction(module, fn);
+            allFnStates.add(states);
+            boolean[] regAcc = new boolean[fn.numRegions];
+            allFnRegionAccessed[i] = regAcc;
+            boolean[] pns = new boolean[fn.paramTypes.size()];
+            Arrays.fill(pns, true);
+            paramNeverStored[i] = pns;
+            boolean pure = !fnAllocates[i] && !fn.name.equals("main");
+            for (int pc = 0; pc < fn.code.size(); pc++) {
+                Instruction ins = fn.code.get(pc);
+                FrameState st = states.get(pc);
+                if (st == null) continue;
+                switch (ins.op) {
+                    case STORE_LOCAL -> {
+                        int idx = (int) ins.arg0;
+                        if (idx >= 0 && idx < pns.length) pns[idx] = false;
+                    }
+                    case GET_FIELD, VEC_LEN -> {
+                        int r = st.stack.get(st.stack.size() - 1).vtype().region();
+                        if (r >= 0 && r < fn.numRegions) regAcc[r] = true;
+                        else pure = false;
+                    }
+                    case SET_FIELD, VEC_GET_I64, VEC_GET_F64, VEC_GET_ELEM_REF -> {
+                        int r = st.stack.get(st.stack.size() - 2).vtype().region();
+                        if (r >= 0 && r < fn.numRegions) regAcc[r] = true;
+                        else pure = false;
+                    }
+                    case VEC_SET_I64, VEC_SET_F64 -> {
+                        int r = st.stack.get(st.stack.size() - 3).vtype().region();
+                        if (r >= 0 && r < fn.numRegions) regAcc[r] = true;
+                        else pure = false;
+                    }
+                    case MARK, RESET, ALLOC_STRUCT, COPY_STRUCT,
+                         VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT,
+                         VEC_RESUME_I64, VEC_RESUME_F64, VEC_RESUME_STRUCT,
+                         VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT, VEC_EMPLACE_STRUCT, VEC_CLOSE,
+                         STR_CONCAT, STR_LEN, STR_EQ, MAP_NEW, MAP_SET, MAP_GET, MAP_LEN, MAP_DELETE,
+                         UNION_PACK, UNION_TAG, PRINT_I32, PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR, PRINT_VEC_I64 -> pure = false;
+                    default -> {}
+                }
+            }
+            fnHasFastAbi[i] = pure;
+            allFnParamSrc.add(computeStackParamSrc(fn, states, pns));
+        }
+
+        // Fixed-point propagate accessed regions & pure fast-ABI eligibility across the call graph
+        boolean changed;
+        do {
+            changed = false;
+            for (int i = 0; i < n; i++) {
+                FunctionDef fn = module.functions.get(i);
+                for (Instruction ins : fn.code) {
+                    if (ins.op != Op.INVOKE) continue;
+                    int cIdx = (int) ins.arg0;
+                    if (fnHasFastAbi[i] && !fnHasFastAbi[cIdx]) {
+                        fnHasFastAbi[i] = false;
+                        changed = true;
+                    }
+                    if (fnHasFastAbi[cIdx]) {
+                        boolean[] cAcc = allFnRegionAccessed[cIdx];
+                        for (int cr = 0; cr < cAcc.length; cr++) {
+                            if (cAcc[cr] && cr < ins.regionMap.length) {
+                                int mr = ins.regionMap[cr];
+                                if (mr >= 0 && mr < fn.numRegions && !allFnRegionAccessed[i][mr]) {
+                                    allFnRegionAccessed[i][mr] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } while (changed);
+
+        // Build accessedRegionList and hoistedVecParams for every function
+        for (int i = 0; i < n; i++) {
+            FunctionDef fn = module.functions.get(i);
+            List<Integer> accList = new ArrayList<>();
+            for (int r = 0; r < fn.numRegions; r++) {
+                if (allFnRegionAccessed[i][r]) accList.add(r);
+            }
+            allFnAccessedRegionList.add(accList);
+
+            List<Integer> vecList = new ArrayList<>();
+            for (int p = 0; p < fn.paramTypes.size(); p++) {
+                ValueType pt = fn.paramTypes.get(p);
+                if (paramNeverStored[i][p] && pt.isRefVec() && pt.region() >= 0
+                        && pt.region() < fn.numRegions && allFnRegionAccessed[i][pt.region()]) {
+                    vecList.add(p);
+                }
+            }
+            allFnHoistedVecParams.add(vecList);
+        }
+
+        // Verify that every INVOKE inside a fnHasFastAbi function can pass all callee hoistedVecParams from its own hoistedVecParams
+        do {
+            changed = false;
+            for (int i = 0; i < n; i++) {
+                if (!fnHasFastAbi[i]) continue;
+                FunctionDef fn = module.functions.get(i);
+                Map<Integer, int[]> psrc = allFnParamSrc.get(i);
+                List<Integer> callerHoisted = allFnHoistedVecParams.get(i);
+                for (int pc = 0; pc < fn.code.size(); pc++) {
+                    Instruction ins = fn.code.get(pc);
+                    if (ins.op != Op.INVOKE) continue;
+                    int cIdx = (int) ins.arg0;
+                    if (!fnHasFastAbi[cIdx]) {
+                        fnHasFastAbi[i] = false;
+                        changed = true;
+                        break;
+                    }
+                    FunctionDef callee = module.functions.get(cIdx);
+                    List<Integer> cVecs = allFnHoistedVecParams.get(cIdx);
+                    if (!cVecs.isEmpty()) {
+                        int[] src = psrc.get(pc);
+                        int nCParams = callee.paramTypes.size();
+                        if (src == null || src.length < nCParams) {
+                            fnHasFastAbi[i] = false;
+                            changed = true;
+                            break;
+                        }
+                        int base = src.length - nCParams;
+                        for (int cp : cVecs) {
+                            int callerParam = src[base + cp];
+                            if (callerParam < 0 || !callerHoisted.contains(callerParam)) {
+                                fnHasFastAbi[i] = false;
+                                changed = true;
+                                break;
+                            }
+                        }
+                        if (!fnHasFastAbi[i]) break;
+                    }
+                }
+            }
+        } while (changed);
+
+        // Compute fast method names & descriptors
+        for (int i = 0; i < n; i++) {
+            if (!fnHasFastAbi[i]) continue;
+            FunctionDef fn = module.functions.get(i);
+            fnFastName[i] = "_gvm$" + fn.name + "$fast";
+            StringBuilder fsb = new StringBuilder("(");
+            for (ValueType pt : fn.paramTypes) fsb.append(gvmJvmType(pt));
+            for (int ignored : allFnAccessedRegionList.get(i)) fsb.append(SEG_DESC);
+            for (int ignored : allFnHoistedVecParams.get(i)) fsb.append("I");
+            fsb.append(')');
+            fsb.append(fn.returnTypes.isEmpty() ? "V" : gvmJvmType(fn.returnTypes.get(0)));
+            fnFastDesc[i] = fsb.toString();
+        }
+    }
+
     public byte[] emitClassBytes() {
         Verifier.verifyModule(module);
+        LoopOptimizer.optimizeModule(module);
+        Verifier.verifyModule(module);
         computeAllocatingFunctions();
+        computeFastAbis();
         String prefix = simpleName + "__";
         for (FunctionDef fn : module.functions) {
             if (fn.name.startsWith(prefix) && !fn.name.substring(prefix.length()).startsWith("init_")
@@ -593,14 +809,17 @@ public final class JvmClassEmitter {
                     push = 1;
                     pushVal = cur.length > 0 ? cur[cur.length - 1] : -1;
                 }
-                case PUSH_I64, PUSH_F64, PUSH_BOOL, PUSH_STR_LIT, ALLOC_STRUCT,
+                case PUSH_I32, PUSH_I64, PUSH_F64, PUSH_BOOL, PUSH_STR_LIT, ALLOC_STRUCT,
                      VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT, MAP_NEW, VEC_EMPLACE_STRUCT -> push = 1;
                 case POP, STORE_LOCAL, JMP_IF_FALSE, VEC_RESUME_I64, VEC_RESUME_F64, VEC_RESUME_STRUCT,
                      VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT,
-                     PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR, PRINT_VEC_I64, RET -> pop = 1;
-                case NEG, NOT, FNEG, FSQRT, FSIN, FCOS, FABS, I64_TO_F64, F64_TO_I64, GET_FIELD, GET_SUBSTRUCT_REF,
+                     PRINT_I32, PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR, PRINT_VEC_I64, RET -> pop = 1;
+                case I32_NEG, I32_TO_I64, I64_TO_I32, I32_TO_F64, F64_TO_I32,
+                     NEG, NOT, FNEG, FSQRT, FSIN, FCOS, FABS, I64_TO_F64, F64_TO_I64, GET_FIELD, GET_SUBSTRUCT_REF,
                      VEC_LEN, STR_LEN, MAP_LEN, UNION_PACK, UNION_TAG, UNION_UNPACK -> { pop = 1; push = 1; }
-                case ADD, SUB, MUL, DIV, MOD, EQ, NEQ, LT, LE, GT, GE, AND, OR,
+                case I32_ADD, I32_SUB, I32_MUL, I32_DIV, I32_MOD, I32_BAND, I32_BOR, I32_BXOR,
+                     I32_SHL, I32_SHR, I32_USHR, I32_EQ, I32_NEQ, I32_LT, I32_LE, I32_GT, I32_GE,
+                     ADD, SUB, MUL, DIV, MOD, BAND, BOR, BXOR, SHL, SHR, USHR, EQ, NEQ, LT, LE, GT, GE, AND, OR,
                      FADD, FSUB, FMUL, FDIV, FEQ, FNEQ, FLT, FLE, FGT, FGE,
                      VEC_GET_I64, VEC_GET_F64, VEC_GET_ELEM_REF, STR_CONCAT, STR_EQ, MAP_GET -> { pop = 2; push = 1; }
                 case SET_FIELD, COPY_STRUCT, MAP_DELETE -> pop = 2;
@@ -652,176 +871,54 @@ public final class JvmClassEmitter {
     }
 
     private void emitInternalFunction(FunctionDef fn) {
-        Map<Integer, FrameState> states = Verifier.analyzeFunction(module, fn);
         int fnIdx = module.functions.indexOf(fn);
+        Map<Integer, FrameState> states = allFnStates.get(fnIdx);
         boolean thisFnAllocates = fnIdx >= 0 && fnAllocates[fnIdx];
         int nParams = fn.paramTypes.size();
-        int rtSlot = 2 * nParams + fn.numRegions;
+        int[] localJvmSlot = new int[fn.localTypes.size()];
+        int paramSlotCursor = 0;
+        for (int p = 0; p < nParams; p++) {
+            localJvmSlot[p] = paramSlotCursor;
+            paramSlotCursor += gvmJvmSlotSize(fn.paramTypes.get(p));
+        }
+        int regionBaseSlot = paramSlotCursor;
+        int rtSlot = regionBaseSlot + fn.numRegions;
 
-        // Optimization #2: Hoist ByteBuffer per accessed region into a JVM local variable
-        // Optimization #2b: Defer open-vector header length writes until VEC_CLOSE when no read/call observes the open vector
-        boolean[] regionAccessed = new boolean[fn.numRegions];
-        boolean[] deferVecLenFlush = new boolean[fn.numRegions];
-        boolean[] paramNeverStored = new boolean[nParams];
-        Arrays.fill(deferVecLenFlush, true);
-        Arrays.fill(paramNeverStored, true);
-        boolean usesOnlySeg = !thisFnAllocates && fn.arenaRegion < 0 && !fn.name.equals("main");
-        boolean hasSelfCall = false;
-        for (int i = 0; i < fn.code.size(); i++) {
-            Instruction ins = fn.code.get(i);
-            FrameState st = states.get(i);
-            if (st == null) continue;
-            switch (ins.op) {
-                case STORE_LOCAL -> {
-                    int idx = (int) ins.arg0;
-                    if (idx >= 0 && idx < nParams) paramNeverStored[idx] = false;
-                }
-                case GET_FIELD -> {
-                    ValueType vt = st.stack.get(st.stack.size() - 1).vtype();
-                    int r = vt.region();
-                    if (r >= 0 && r < fn.numRegions) regionAccessed[r] = true;
-                    else usesOnlySeg = false;
-                }
-                case VEC_LEN -> {
-                    ValueType vt = st.stack.get(st.stack.size() - 1).vtype();
-                    int r = vt.region();
-                    if (r >= 0 && r < fn.numRegions) {
-                        regionAccessed[r] = true;
-                        if (st.openVecs[r] != null) deferVecLenFlush[r] = false;
-                    } else {
-                        usesOnlySeg = false;
-                    }
-                }
-                case SET_FIELD -> {
-                    ValueType vt = st.stack.get(st.stack.size() - 2).vtype();
-                    int r = vt.region();
-                    if (r >= 0 && r < fn.numRegions) regionAccessed[r] = true;
-                    else usesOnlySeg = false;
-                }
-                case VEC_GET_I64, VEC_GET_F64, VEC_GET_ELEM_REF -> {
-                    ValueType vt = st.stack.get(st.stack.size() - 2).vtype();
-                    int r = vt.region();
-                    if (r >= 0 && r < fn.numRegions) {
-                        regionAccessed[r] = true;
-                        if (st.openVecs[r] != null) deferVecLenFlush[r] = false;
-                    } else {
-                        usesOnlySeg = false;
-                    }
-                }
-                case VEC_SET_I64, VEC_SET_F64 -> {
-                    ValueType vt = st.stack.get(st.stack.size() - 3).vtype();
-                    int r = vt.region();
-                    if (r >= 0 && r < fn.numRegions) {
-                        regionAccessed[r] = true;
-                        if (st.openVecs[r] != null) deferVecLenFlush[r] = false;
-                    } else {
-                        usesOnlySeg = false;
-                    }
-                }
-                case PRINT_VEC_I64 -> {
-                    ValueType vt = st.stack.get(st.stack.size() - 1).vtype();
-                    int r = vt.region();
-                    if (r >= 0 && r < fn.numRegions && st.openVecs[r] != null) deferVecLenFlush[r] = false;
-                    usesOnlySeg = false;
-                }
-                case INVOKE -> {
-                    for (int cr : ins.regionMap) {
-                        if (cr >= 0 && cr < fn.numRegions && st.openVecs[cr] != null) deferVecLenFlush[cr] = false;
-                    }
-                    int calleeIdx = (int) ins.arg0;
-                    if (calleeIdx == fnIdx) {
-                        hasSelfCall = true;
-                        for (int r = 0; r < ins.regionMap.length; r++) {
-                            if (ins.regionMap[r] != r) usesOnlySeg = false;
-                        }
-                    } else {
-                        usesOnlySeg = false;
-                    }
-                }
-                case RET, RET_VOID -> {
-                    for (int r = 0; r < fn.numRegions; r++) {
-                        if (st.openVecs[r] != null) deferVecLenFlush[r] = false;
-                    }
-                }
-                case MARK, RESET, ALLOC_STRUCT, COPY_STRUCT,
-                     VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT,
-                     VEC_RESUME_I64, VEC_RESUME_F64, VEC_RESUME_STRUCT,
-                     VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT, VEC_EMPLACE_STRUCT, VEC_CLOSE,
-                     STR_CONCAT, STR_LEN, STR_EQ, MAP_NEW, MAP_SET, MAP_GET, MAP_LEN, MAP_DELETE,
-                     UNION_PACK, UNION_TAG, PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR -> usesOnlySeg = false;
-                default -> {}
-            }
-        }
+        // Optimization #2b: Always defer open-vector header length writes to NoFlush pushes,
+        // and emit a single `vecFlushLen` right before any read/call/return that actually observes the open vector.
+        boolean[] openVecNeedsFlush = new boolean[fn.numRegions];
+        Arrays.fill(openVecNeedsFlush, true);
 
-        // Optimization #5: Hoist immutable ArrayList parameter lengths into CPU registers for non-allocating functions
-        Map<Integer, int[]> paramSrcMap = !thisFnAllocates ? computeStackParamSrc(fn, states, paramNeverStored) : Map.of();
-        List<Integer> accessedRegionList = new ArrayList<>();
-        for (int r = 0; r < fn.numRegions; r++) {
-            if (regionAccessed[r]) accessedRegionList.add(r);
-        }
-        List<Integer> hoistedVecParamList = new ArrayList<>();
-        if (!thisFnAllocates) {
-            for (int p = 0; p < nParams; p++) {
-                ValueType pt = fn.paramTypes.get(p);
-                if (paramNeverStored[p] && pt.isRefVec() && pt.region() >= 0 && pt.region() < fn.numRegions && regionAccessed[pt.region()]) {
-                    hoistedVecParamList.add(p);
-                }
-            }
-        }
-
-        // Optimization #6: Self-recursive pure non-allocating fast path (`_gvm$fn$fast`) passing ByteBuffer & vecLen directly
-        boolean emitSelfRecFast = usesOnlySeg && hasSelfCall && !accessedRegionList.isEmpty();
-        if (emitSelfRecFast && !hoistedVecParamList.isEmpty()) {
-            for (int i = 0; i < fn.code.size(); i++) {
-                Instruction ins = fn.code.get(i);
-                if (ins.op == Op.INVOKE && (int) ins.arg0 == fnIdx) {
-                    int[] src = paramSrcMap.get(i);
-                    if (src == null || src.length < nParams) {
-                        emitSelfRecFast = false;
-                        break;
-                    }
-                    int base = src.length - nParams;
-                    for (int p : hoistedVecParamList) {
-                        if (src[base + p] != p) {
-                            emitSelfRecFast = false;
-                            break;
-                        }
-                    }
-                    if (!emitSelfRecFast) break;
-                }
-            }
-        }
+        // Optimization #5 & #6: Hoisted ByteBuffer + int vecLen & generalized $fast ABI for all pure non-allocating helpers
+        Map<Integer, int[]> paramSrcMap = allFnParamSrc.get(fnIdx);
+        List<Integer> accessedRegionList = allFnAccessedRegionList.get(fnIdx);
+        List<Integer> hoistedVecParamList = allFnHoistedVecParams.get(fnIdx);
+        boolean emitSelfRecFast = fnHasFastAbi[fnIdx];
 
         int[] segSlot = new int[fn.numRegions];
         Arrays.fill(segSlot, -1);
         int[] vecLenSlot = new int[nParams];
         Arrays.fill(vecLenSlot, -1);
 
-        int localVarStart;
         int totalLocals;
-        String fastName = "_gvm$" + fn.name + "$fast";
-        String fastDesc = null;
+        String fastName = fnFastName[fnIdx];
+        String fastDesc = fnFastDesc[fnIdx];
 
         if (emitSelfRecFast) {
-            StringBuilder fsb = new StringBuilder("(");
-            for (ValueType pt : fn.paramTypes) fsb.append(gvmJvmType(pt));
-            int slot = 2 * nParams;
+            int slot = paramSlotCursor;
             for (int r : accessedRegionList) {
                 segSlot[r] = slot++;
-                fsb.append(SEG_DESC);
             }
             for (int p : hoistedVecParamList) {
-                vecLenSlot[p] = slot;
-                slot += 2;
-                fsb.append("J");
+                vecLenSlot[p] = slot++;
             }
-            fsb.append(')');
-            fsb.append(fn.returnTypes.isEmpty() ? "V" : gvmJvmType(fn.returnTypes.get(0)));
-            fastDesc = fsb.toString();
-            localVarStart = slot;
-            totalLocals = localVarStart + 2 * (fn.localTypes.size() - nParams);
+            for (int l = nParams; l < fn.localTypes.size(); l++) {
+                localJvmSlot[l] = slot;
+                slot += gvmJvmSlotSize(fn.localTypes.get(l));
+            }
+            totalLocals = slot;
 
-            // Emit tiny entry stub `_gvm$fn` that loads hoisted ByteBuffers & vecLens ONCE and delegates to `$fast`
+            // Emit tiny entry stub `_gvm$fn` that loads hoisted ByteBuffers & int vecLens ONCE and delegates to `$fast`
             CodeBuf stub = new CodeBuf(cp);
             int stubNext = rtSlot + 1;
             int[] stubSegSlots = new int[fn.numRegions];
@@ -830,12 +927,13 @@ public final class JvmClassEmitter {
                 stubSegSlots[r] = stubNext++;
                 stub.varOp(OP_ALOAD, rtSlot);
                 stub.getfield(RT_INTERNAL, "stacks", "[" + SEG_DESC);
-                stub.varOp(OP_ILOAD, 2 * nParams + r);
+                stub.varOp(OP_ILOAD, regionBaseSlot + r);
                 stub.u1(OP_AALOAD);
                 stub.varOp(OP_ASTORE, stubSegSlots[r]);
             }
             for (int p = 0; p < nParams; p++) {
-                stub.varOp(fn.paramTypes.get(p).kind() == TypeKind.F64 ? OP_DLOAD : OP_LLOAD, 2 * p);
+                TypeKind pk = fn.paramTypes.get(p).kind();
+                stub.varOp(pk == TypeKind.I32 ? OP_ILOAD : (pk == TypeKind.F64 ? OP_DLOAD : OP_LLOAD), localJvmSlot[p]);
             }
             for (int r : accessedRegionList) {
                 stub.varOp(OP_ALOAD, stubSegSlots[r]);
@@ -843,31 +941,38 @@ public final class JvmClassEmitter {
             for (int p : hoistedVecParamList) {
                 int r = fn.paramTypes.get(p).region();
                 stub.varOp(OP_ALOAD, stubSegSlots[r]);
-                stub.varOp(OP_LLOAD, 2 * p);
+                stub.varOp(OP_LLOAD, localJvmSlot[p]);
                 stub.u1(OP_L2I);
                 stub.invokevirtual("java/nio/ByteBuffer", "getLong", "(I)J");
+                stub.u1(OP_L2I);
             }
             stub.invokestatic(className, fastName, fastDesc);
             if (fn.returnTypes.isEmpty()) stub.u1(OP_RETURN);
-            else stub.u1(fn.returnTypes.get(0).kind() == TypeKind.F64 ? OP_DRETURN : OP_LRETURN);
+            else {
+                TypeKind rk = fn.returnTypes.get(0).kind();
+                stub.u1(rk == TypeKind.I32 ? OP_IRETURN : (rk == TypeKind.F64 ? OP_DRETURN : OP_LRETURN));
+            }
             methods.add(new MethodRec(
                     ACC_PUBLIC | ACC_STATIC,
                     "_gvm$" + fn.name,
                     internalFnDesc(fn),
                     stub.toBytes(),
-                    Math.max(16, 2 * nParams + accessedRegionList.size() + 2 * hoistedVecParamList.size() + 6),
+                    Math.max(16, paramSlotCursor + accessedRegionList.size() + hoistedVecParamList.size() + 6),
                     stubNext + 2
             ));
         } else {
-            localVarStart = rtSlot + 1;
-            totalLocals = localVarStart + 2 * (fn.localTypes.size() - nParams);
+            int slot = rtSlot + 1;
+            for (int l = nParams; l < fn.localTypes.size(); l++) {
+                localJvmSlot[l] = slot;
+                slot += gvmJvmSlotSize(fn.localTypes.get(l));
+            }
             for (int r : accessedRegionList) {
-                segSlot[r] = totalLocals++;
+                segSlot[r] = slot++;
             }
             for (int p : hoistedVecParamList) {
-                vecLenSlot[p] = totalLocals;
-                totalLocals += 2;
+                vecLenSlot[p] = slot++;
             }
+            totalLocals = slot;
         }
 
         int maxGvmStack = 0;
@@ -886,24 +991,25 @@ public final class JvmClassEmitter {
                 if (!thisFnAllocates) {
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.getfield(RT_INTERNAL, "stacks", "[" + SEG_DESC);
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.u1(OP_AALOAD);
                     cb.varOp(OP_ASTORE, segSlot[r]);
                 } else {
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "stackSeg", "(I" + RT_DESC + ")" + SEG_DESC);
                     cb.varOp(OP_ASTORE, segSlot[r]);
                 }
             }
-            // Hoist immutable vector lengths once at function entry
+            // Hoist immutable vector lengths (int) once at function entry
             for (int p : hoistedVecParamList) {
                 int r = fn.paramTypes.get(p).region();
                 cb.varOp(OP_ALOAD, segSlot[r]);
-                cb.varOp(OP_LLOAD, 2 * p);
+                cb.varOp(OP_LLOAD, localJvmSlot[p]);
                 cb.u1(OP_L2I);
                 cb.invokevirtual("java/nio/ByteBuffer", "getLong", "(I)J");
-                cb.varOp(OP_LSTORE, vecLenSlot[p]);
+                cb.u1(OP_L2I);
+                cb.varOp(OP_ISTORE, vecLenSlot[p]);
             }
         }
 
@@ -920,7 +1026,33 @@ public final class JvmClassEmitter {
             if (st == null) { pc++; continue; }
             int[] srcStack = paramSrcMap.get(pc);
 
-            // Optimization #3a: Peephole fusion of VEC_GET_ELEM_REF + GET_FIELD (using hoisted ByteBuffer & vecLen)
+            // Optimization #3d: Peephole fusion of I32 LOAD_LOCAL + PUSH_I32 k + I32_ADD/SUB + STORE_LOCAL -> IINC (3 bytes!)
+            if (ins.op == Op.LOAD_LOCAL
+                    && pc + 3 < nCode
+                    && !jumpTargets.contains(pc + 1)
+                    && !jumpTargets.contains(pc + 2)
+                    && !jumpTargets.contains(pc + 3)) {
+                Instruction i1 = fn.code.get(pc + 1);
+                Instruction i2 = fn.code.get(pc + 2);
+                Instruction i3 = fn.code.get(pc + 3);
+                int lidx = (int) ins.arg0;
+                if (i1.op == Op.PUSH_I32
+                        && (i2.op == Op.I32_ADD || i2.op == Op.I32_SUB)
+                        && i3.op == Op.STORE_LOCAL && (int) i3.arg0 == lidx
+                        && fn.localTypes.get(lidx).kind() == TypeKind.I32
+                        && localJvmSlot[lidx] <= 255) {
+                    long delta = i2.op == Op.I32_ADD ? i1.arg0 : -i1.arg0;
+                    if (delta >= -128 && delta <= 127) {
+                        cb.u1(OP_IINC);
+                        cb.u1(localJvmSlot[lidx]);
+                        cb.u1((int) (delta & 0xFF));
+                        pc += 4;
+                        continue;
+                    }
+                }
+            }
+
+            // Optimization #3a: Peephole fusion of VEC_GET_ELEM_REF + GET_FIELD (using hoisted ByteBuffer & int vecLen)
             if (ins.op == Op.VEC_GET_ELEM_REF
                     && pc + 1 < nCode
                     && !jumpTargets.contains(pc + 1)
@@ -929,34 +1061,39 @@ public final class JvmClassEmitter {
                 StructDef sd = module.structs.get((int) ins.arg0);
                 ValueType ft = sd.fields.get((int) nxt.arg0).vtype;
                 ValueType vecVt = st.stack.get(st.stack.size() - 2).vtype();
+                boolean idxIsInt = st.stack.get(st.stack.size() - 1).vtype().kind() == TypeKind.I32;
                 int r = vecVt.region();
                 int vecParam = (srcStack != null && srcStack.length >= 2) ? srcStack[srcStack.length - 2] : -1;
-                cb.pushInt(sd.byteSize);
-                cb.pushInt(nxt.arg1);
                 if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                    if (!emitSelfRecFast && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
+                    cb.pushInt(sd.byteSize);
+                    cb.pushInt(nxt.arg1);
                     cb.varOp(OP_ALOAD, segSlot[r]);
                     if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
-                        cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
-                        if (ft.kind() == TypeKind.F64) {
-                            cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64Len", "(JJII" + SEG_DESC + "J)D");
+                        if (idxIsInt) {
+                            cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                            if (ft.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64LenInt", "(JIII" + SEG_DESC + "I)D");
+                            else cb.invokestatic(RT_INTERNAL, "vecGetStructFieldLenInt", "(JIII" + SEG_DESC + "I)J");
                         } else {
-                            cb.invokestatic(RT_INTERNAL, "vecGetStructFieldLen", "(JJII" + SEG_DESC + "J)J");
+                            cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                            if (ft.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64Len", "(JJII" + SEG_DESC + "I)D");
+                            else cb.invokestatic(RT_INTERNAL, "vecGetStructFieldLen", "(JJII" + SEG_DESC + "I)J");
                         }
+                    } else if (idxIsInt) {
+                        if (ft.kind() == TypeKind.F64) cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64SegInt", "(JIII" + SEG_DESC + ")D");
+                        else cb.invokestatic(RT_INTERNAL, "vecGetStructFieldSegInt", "(JIII" + SEG_DESC + ")J");
                     } else if (ft.kind() == TypeKind.F64) {
                         cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64Seg", "(JJII" + SEG_DESC + ")D");
                     } else {
                         cb.invokestatic(RT_INTERNAL, "vecGetStructFieldSeg", "(JJII" + SEG_DESC + ")J");
                     }
-                } else {
-                    cb.varOp(OP_ALOAD, rtSlot);
-                    if (ft.kind() == TypeKind.F64) {
-                        cb.invokestatic(RT_INTERNAL, "vecGetStructFieldF64", "(JJII" + RT_DESC + ")D");
-                    } else {
-                        cb.invokestatic(RT_INTERNAL, "vecGetStructField", "(JJII" + RT_DESC + ")J");
-                    }
+                    pc += 2;
+                    continue;
                 }
-                pc += 2;
-                continue;
             }
 
             // Optimization #3b: Peephole fusion of VEC_GET_ELEM_REF + simple value push + SET_FIELD
@@ -967,12 +1104,19 @@ public final class JvmClassEmitter {
                     && fn.code.get(pc + 2).op == Op.SET_FIELD) {
                 Instruction valIns = fn.code.get(pc + 1);
                 if (valIns.op == Op.PUSH_I64 || valIns.op == Op.PUSH_F64 || valIns.op == Op.PUSH_BOOL || valIns.op == Op.LOAD_LOCAL) {
+                    boolean canFuseVal = valIns.op != Op.LOAD_LOCAL || fn.localTypes.get((int) valIns.arg0).kind() != TypeKind.I32;
                     Instruction setIns = fn.code.get(pc + 2);
                     StructDef sd = module.structs.get((int) ins.arg0);
                     ValueType vecVt = st.stack.get(st.stack.size() - 2).vtype();
+                    boolean idxIsInt = st.stack.get(st.stack.size() - 1).vtype().kind() == TypeKind.I32;
                     int r = vecVt.region();
                     int vecParam = (srcStack != null && srcStack.length >= 2) ? srcStack[srcStack.length - 2] : -1;
-                    if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                    if (canFuseVal && r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
+                        if (!emitSelfRecFast && st.openVecs[r] != null) {
+                            cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                            cb.varOp(OP_ALOAD, rtSlot);
+                            cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                        }
                         boolean isF64 = false;
                         switch (valIns.op) {
                             case PUSH_I64 -> cb.pushLong(valIns.arg0);
@@ -980,7 +1124,7 @@ public final class JvmClassEmitter {
                             case PUSH_BOOL -> cb.pushLong(valIns.arg0 != 0 ? 1L : 0L);
                             case LOAD_LOCAL -> {
                                 int lidx = (int) valIns.arg0;
-                                int lslot = lidx < nParams ? 2 * lidx : localVarStart + 2 * (lidx - nParams);
+                                int lslot = localJvmSlot[lidx];
                                 isF64 = fn.localTypes.get(lidx).kind() == TypeKind.F64;
                                 cb.varOp(isF64 ? OP_DLOAD : OP_LLOAD, lslot);
                             }
@@ -990,12 +1134,18 @@ public final class JvmClassEmitter {
                         cb.pushInt(setIns.arg1);
                         cb.varOp(OP_ALOAD, segSlot[r]);
                         if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
-                            cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
-                            if (isF64) {
-                                cb.invokestatic(RT_INTERNAL, "vecSetStructFieldF64Len", "(JJDII" + SEG_DESC + "J)V");
+                            if (idxIsInt) {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                if (isF64) cb.invokestatic(RT_INTERNAL, "vecSetStructFieldF64LenInt", "(JIDII" + SEG_DESC + "I)V");
+                                else cb.invokestatic(RT_INTERNAL, "vecSetStructFieldLenInt", "(JIJII" + SEG_DESC + "I)V");
                             } else {
-                                cb.invokestatic(RT_INTERNAL, "vecSetStructFieldLen", "(JJJII" + SEG_DESC + "J)V");
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                if (isF64) cb.invokestatic(RT_INTERNAL, "vecSetStructFieldF64Len", "(JJDII" + SEG_DESC + "I)V");
+                                else cb.invokestatic(RT_INTERNAL, "vecSetStructFieldLen", "(JJJII" + SEG_DESC + "I)V");
                             }
+                        } else if (idxIsInt) {
+                            if (isF64) cb.invokestatic(RT_INTERNAL, "vecSetStructFieldF64SegInt", "(JIDII" + SEG_DESC + ")V");
+                            else cb.invokestatic(RT_INTERNAL, "vecSetStructFieldSegInt", "(JIJII" + SEG_DESC + ")V");
                         } else if (isF64) {
                             cb.invokestatic(RT_INTERNAL, "vecSetStructFieldF64Seg", "(JJDII" + SEG_DESC + ")V");
                         } else {
@@ -1007,11 +1157,73 @@ public final class JvmClassEmitter {
                 }
             }
 
-            // Optimization #3c: Fuse compare + JMP_IF_FALSE directly into single LCMP/DCMP + IFxx (4B vs 21B!)
+            // Optimization #3c-1: Fuse F{EQ..GE} + NOT + JMP_IF_FALSE directly into NaN-exact DCMP + direct branch
+            if (pc + 2 < nCode
+                    && !jumpTargets.contains(pc + 1)
+                    && !jumpTargets.contains(pc + 2)
+                    && fn.code.get(pc + 1).op == Op.NOT
+                    && fn.code.get(pc + 2).op == Op.JMP_IF_FALSE) {
+                int targetPc = (int) fn.code.get(pc + 2).arg0;
+                int cmpOp = -1;
+                int trueBranch = -1;
+                switch (ins.op) {
+                    case FEQ -> { cmpOp = OP_DCMPG; trueBranch = OP_IFEQ; }
+                    case FNEQ -> { cmpOp = OP_DCMPL; trueBranch = OP_IFNE; }
+                    case FLT -> { cmpOp = OP_DCMPG; trueBranch = OP_IFLT; }
+                    case FLE -> { cmpOp = OP_DCMPG; trueBranch = OP_IFLE; }
+                    case FGT -> { cmpOp = OP_DCMPL; trueBranch = OP_IFGT; }
+                    case FGE -> { cmpOp = OP_DCMPL; trueBranch = OP_IFGE; }
+                    default -> {}
+                }
+                if (cmpOp >= 0) {
+                    cb.u1(cmpOp);
+                    int site = cb.pos();
+                    cb.u1(trueBranch);
+                    cb.i2(0);
+                    patchSites2.add(new int[]{site, targetPc});
+                    pc += 3;
+                    continue;
+                }
+            }
+
+            // Optimization #3c-2: Fuse NOT + JMP_IF_FALSE directly into LCONST_0 + LCMP + IFNE (zero 0L/1L materialization)
+            if (ins.op == Op.NOT
+                    && pc + 1 < nCode
+                    && !jumpTargets.contains(pc + 1)
+                    && fn.code.get(pc + 1).op == Op.JMP_IF_FALSE) {
+                int targetPc = (int) fn.code.get(pc + 1).arg0;
+                cb.u1(OP_LCONST_0);
+                cb.u1(OP_LCMP);
+                int site = cb.pos();
+                cb.u1(OP_IFNE);
+                cb.i2(0);
+                patchSites2.add(new int[]{site, targetPc});
+                pc += 2;
+                continue;
+            }
+
+            // Optimization #3c: Fuse compare + JMP_IF_FALSE directly into IF_ICMPxx (3B!) or LCMP/DCMP + IFxx (4B!)
             if (pc + 1 < nCode
                     && !jumpTargets.contains(pc + 1)
                     && fn.code.get(pc + 1).op == Op.JMP_IF_FALSE) {
                 int targetPc = (int) fn.code.get(pc + 1).arg0;
+                int intInvBranch = switch (ins.op) {
+                    case I32_EQ -> OP_IF_ICMPNE;
+                    case I32_NEQ -> OP_IF_ICMPEQ;
+                    case I32_LT -> OP_IF_ICMPGE;
+                    case I32_LE -> OP_IF_ICMPGT;
+                    case I32_GT -> OP_IF_ICMPLE;
+                    case I32_GE -> OP_IF_ICMPLT;
+                    default -> -1;
+                };
+                if (intInvBranch >= 0) {
+                    int site = cb.pos();
+                    cb.u1(intInvBranch);
+                    cb.i2(0);
+                    patchSites2.add(new int[]{site, targetPc});
+                    pc += 2;
+                    continue;
+                }
                 int cmpOp = -1;
                 int invBranch = -1;
                 switch (ins.op) {
@@ -1041,27 +1253,68 @@ public final class JvmClassEmitter {
             }
 
             switch (ins.op) {
+                case PUSH_I32 -> cb.pushInt((int) ins.arg0);
                 case PUSH_I64 -> cb.pushLong(ins.arg0);
                 case PUSH_F64 -> cb.pushDouble(Double.longBitsToDouble(ins.arg0));
                 case PUSH_BOOL -> cb.pushLong(ins.arg0 != 0 ? 1L : 0L);
-                case POP -> cb.u1(OP_POP2);
-                case DUP -> cb.u1(OP_DUP2);
+                case POP -> {
+                    TypeKind tk = st.stack.get(st.stack.size() - 1).vtype().kind();
+                    cb.u1(tk == TypeKind.I32 ? OP_POP : OP_POP2);
+                }
+                case DUP -> {
+                    TypeKind tk = st.stack.get(st.stack.size() - 1).vtype().kind();
+                    cb.u1(tk == TypeKind.I32 ? OP_DUP : OP_DUP2);
+                }
                 case LOAD_LOCAL -> {
                     int idx = (int) ins.arg0;
-                    int slot = idx < nParams ? 2 * idx : localVarStart + 2 * (idx - nParams);
-                    cb.varOp(fn.localTypes.get(idx).kind() == TypeKind.F64 ? OP_DLOAD : OP_LLOAD, slot);
+                    int slot = localJvmSlot[idx];
+                    TypeKind lk = fn.localTypes.get(idx).kind();
+                    cb.varOp(lk == TypeKind.I32 ? OP_ILOAD : (lk == TypeKind.F64 ? OP_DLOAD : OP_LLOAD), slot);
                 }
                 case STORE_LOCAL -> {
                     int idx = (int) ins.arg0;
-                    int slot = idx < nParams ? 2 * idx : localVarStart + 2 * (idx - nParams);
-                    cb.varOp(fn.localTypes.get(idx).kind() == TypeKind.F64 ? OP_DSTORE : OP_LSTORE, slot);
+                    int slot = localJvmSlot[idx];
+                    TypeKind lk = fn.localTypes.get(idx).kind();
+                    cb.varOp(lk == TypeKind.I32 ? OP_ISTORE : (lk == TypeKind.F64 ? OP_DSTORE : OP_LSTORE), slot);
                 }
+                case I32_ADD -> cb.u1(OP_IADD);
+                case I32_SUB -> cb.u1(OP_ISUB);
+                case I32_MUL -> cb.u1(OP_IMUL);
+                case I32_DIV -> cb.u1(OP_IDIV);
+                case I32_MOD -> cb.u1(OP_IREM);
+                case I32_NEG -> cb.u1(OP_INEG);
+                case I32_BAND -> cb.u1(OP_IAND);
+                case I32_BOR -> cb.u1(OP_IOR);
+                case I32_BXOR -> cb.u1(OP_IXOR);
+                case I32_SHL -> cb.u1(OP_ISHL);
+                case I32_SHR -> cb.u1(OP_ISHR);
+                case I32_USHR -> cb.u1(OP_IUSHR);
+                case I32_EQ -> cb.emitIntCmpToLong(OP_IF_ICMPEQ);
+                case I32_NEQ -> cb.emitIntCmpToLong(OP_IF_ICMPNE);
+                case I32_LT -> cb.emitIntCmpToLong(OP_IF_ICMPLT);
+                case I32_LE -> cb.emitIntCmpToLong(OP_IF_ICMPLE);
+                case I32_GT -> cb.emitIntCmpToLong(OP_IF_ICMPGT);
+                case I32_GE -> cb.emitIntCmpToLong(OP_IF_ICMPGE);
+                case I32_TO_I64 -> cb.u1(OP_I2L);
+                case I64_TO_I32 -> cb.u1(OP_L2I);
+                case I32_TO_F64 -> cb.u1(OP_I2D);
+                case F64_TO_I32 -> cb.u1(OP_D2I);
                 case ADD -> cb.u1(OP_LADD);
                 case SUB -> cb.u1(OP_LSUB);
                 case MUL -> cb.u1(OP_LMUL);
                 case DIV -> cb.u1(OP_LDIV);
-                case MOD -> cb.u1(OP_LREM);
+                case MOD -> {
+                    boolean constDiv = pc > 0 && !jumpTargets.contains(pc) && fn.code.get(pc - 1).op == Op.PUSH_I64;
+                    if (constDiv) cb.u1(OP_LREM);
+                    else cb.invokestatic(RT_INTERNAL, "remI64", "(JJ)J");
+                }
                 case NEG -> cb.u1(OP_LNEG);
+                case BAND -> cb.u1(OP_LAND);
+                case BOR -> cb.u1(OP_LOR);
+                case BXOR -> cb.u1(OP_LXOR);
+                case SHL -> { cb.u1(OP_L2I); cb.u1(OP_LSHL); }
+                case SHR -> { cb.u1(OP_L2I); cb.u1(OP_LSHR); }
+                case USHR -> { cb.u1(OP_L2I); cb.u1(OP_LUSHR); }
                 case EQ -> cb.emitCmpToLong(OP_LCMP, OP_IFEQ);
                 case NEQ -> cb.emitCmpToLong(OP_LCMP, OP_IFNE);
                 case LT -> cb.emitCmpToLong(OP_LCMP, OP_IFLT);
@@ -1103,23 +1356,23 @@ public final class JvmClassEmitter {
                     patchSites2.add(new int[]{site, (int) ins.arg0});
                 }
                 case MARK -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + (int) ins.arg0);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "mark", "(I" + RT_DESC + ")V");
                 }
                 case RESET -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + (int) ins.arg0);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "reset", "(I" + RT_DESC + ")V");
                 }
                 case ALLOC_STRUCT -> {
                     int r = (int) ins.arg0;
                     int sz = module.structs.get(ins.arg1).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.pushInt(sz);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "allocStruct", "(II" + RT_DESC + ")J");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, false);
                 }
                 case GET_FIELD -> {
                     ValueType refVt = st.stack.get(st.stack.size() - 1).vtype();
@@ -1168,67 +1421,77 @@ public final class JvmClassEmitter {
                 }
                 case VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT -> {
                     int r = (int) ins.arg0;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecOpen", "(I" + RT_DESC + ")J");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, false);
                 }
                 case VEC_RESUME_I64, VEC_RESUME_F64 -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + (int) ins.arg0);
                     cb.pushInt(8);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecResume", "(JII" + RT_DESC + ")V");
                 }
                 case VEC_RESUME_STRUCT -> {
                     int sz = module.structs.get(ins.arg1).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + (int) ins.arg0);
                     cb.pushInt(sz);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecResume", "(JII" + RT_DESC + ")V");
                 }
                 case VEC_PUSH_I64 -> {
                     int r = (int) ins.arg0;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.varOp(OP_ALOAD, rtSlot);
-                    cb.invokestatic(RT_INTERNAL, deferVecLenFlush[r] ? "vecPushI64NoFlush" : "vecPushI64", "(JI" + RT_DESC + ")V");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    cb.invokestatic(RT_INTERNAL, "vecPushI64NoFlush", "(JI" + RT_DESC + ")V");
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, true);
                 }
                 case VEC_PUSH_F64 -> {
                     int r = (int) ins.arg0;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.varOp(OP_ALOAD, rtSlot);
-                    cb.invokestatic(RT_INTERNAL, deferVecLenFlush[r] ? "vecPushF64NoFlush" : "vecPushF64", "(DI" + RT_DESC + ")V");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    cb.invokestatic(RT_INTERNAL, "vecPushF64NoFlush", "(DI" + RT_DESC + ")V");
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, true);
                 }
                 case VEC_PUSH_STRUCT -> {
                     int r = (int) ins.arg0;
                     int sz = module.structs.get(ins.arg1).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.pushInt(sz);
                     cb.varOp(OP_ALOAD, rtSlot);
-                    cb.invokestatic(RT_INTERNAL, "vecPushStruct", "(JII" + RT_DESC + ")V");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    cb.invokestatic(RT_INTERNAL, "vecPushStructNoFlush", "(JII" + RT_DESC + ")V");
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, true);
                 }
                 case VEC_EMPLACE_STRUCT -> {
                     int r = (int) ins.arg0;
                     int sz = module.structs.get(ins.arg1).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.pushInt(sz);
                     cb.varOp(OP_ALOAD, rtSlot);
-                    cb.invokestatic(RT_INTERNAL, deferVecLenFlush[r] ? "vecEmplaceStructNoFlush" : "vecEmplaceStruct", "(II" + RT_DESC + ")J");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    cb.invokestatic(RT_INTERNAL, "vecEmplaceStructNoFlush", "(II" + RT_DESC + ")J");
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, true);
                 }
                 case VEC_CLOSE -> {
-                    cb.varOp(OP_ILOAD, 2 * nParams + (int) ins.arg0);
+                    int r = (int) ins.arg0;
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "vecClose", "(I" + RT_DESC + ")V");
+                    if (openVecNeedsFlush[r]) {
+                        reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, true);
+                    }
                 }
                 case VEC_LEN -> {
                     int r = st.stack.get(st.stack.size() - 1).vtype().region();
+                    if (!emitSelfRecFast && r >= 0 && r < fn.numRegions && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
                     int vecParam = (srcStack != null && srcStack.length >= 1) ? srcStack[srcStack.length - 1] : -1;
                     if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
                         cb.u1(OP_POP2);
-                        cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
+                        cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                        cb.u1(OP_I2L);
                     } else if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
                         cb.u1(OP_L2I);
                         cb.varOp(OP_ALOAD, segSlot[r]);
@@ -1241,28 +1504,55 @@ public final class JvmClassEmitter {
                 }
                 case VEC_GET_I64 -> {
                     int r = st.stack.get(st.stack.size() - 2).vtype().region();
+                    if (!emitSelfRecFast && r >= 0 && r < fn.numRegions && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
+                    boolean idxIsInt = st.stack.get(st.stack.size() - 1).vtype().kind() == TypeKind.I32;
                     int vecParam = (srcStack != null && srcStack.length >= 2) ? srcStack[srcStack.length - 2] : -1;
                     if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
                         cb.varOp(OP_ALOAD, segSlot[r]);
                         if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
-                            cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
-                            cb.invokestatic(RT_INTERNAL, "vecGetI64Len", "(JJ" + SEG_DESC + "J)J");
+                            if (idxIsInt) {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecGetI64LenInt", "(JI" + SEG_DESC + "I)J");
+                            } else {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecGetI64Len", "(JJ" + SEG_DESC + "I)J");
+                            }
+                        } else if (idxIsInt) {
+                            cb.invokestatic(RT_INTERNAL, "vecGetI64SegInt", "(JI" + SEG_DESC + ")J");
                         } else {
                             cb.invokestatic(RT_INTERNAL, "vecGetI64Seg", "(JJ" + SEG_DESC + ")J");
                         }
                     } else {
+                        if (idxIsInt) cb.u1(OP_I2L);
                         cb.varOp(OP_ALOAD, rtSlot);
                         cb.invokestatic(RT_INTERNAL, "vecGetI64", "(JJ" + RT_DESC + ")J");
                     }
                 }
                 case VEC_SET_I64 -> {
                     int r = st.stack.get(st.stack.size() - 3).vtype().region();
+                    if (!emitSelfRecFast && r >= 0 && r < fn.numRegions && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
+                    boolean idxIsInt = st.stack.get(st.stack.size() - 2).vtype().kind() == TypeKind.I32;
                     int vecParam = (srcStack != null && srcStack.length >= 3) ? srcStack[srcStack.length - 3] : -1;
                     if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
                         cb.varOp(OP_ALOAD, segSlot[r]);
                         if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
-                            cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
-                            cb.invokestatic(RT_INTERNAL, "vecSetI64Len", "(JJJ" + SEG_DESC + "J)V");
+                            if (idxIsInt) {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecSetI64LenInt", "(JIJ" + SEG_DESC + "I)V");
+                            } else {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecSetI64Len", "(JJJ" + SEG_DESC + "I)V");
+                            }
+                        } else if (idxIsInt) {
+                            cb.invokestatic(RT_INTERNAL, "vecSetI64SegInt", "(JIJ" + SEG_DESC + ")V");
                         } else {
                             cb.invokestatic(RT_INTERNAL, "vecSetI64Seg", "(JJJ" + SEG_DESC + ")V");
                         }
@@ -1273,28 +1563,55 @@ public final class JvmClassEmitter {
                 }
                 case VEC_GET_F64 -> {
                     int r = st.stack.get(st.stack.size() - 2).vtype().region();
+                    if (!emitSelfRecFast && r >= 0 && r < fn.numRegions && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
+                    boolean idxIsInt = st.stack.get(st.stack.size() - 1).vtype().kind() == TypeKind.I32;
                     int vecParam = (srcStack != null && srcStack.length >= 2) ? srcStack[srcStack.length - 2] : -1;
                     if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
                         cb.varOp(OP_ALOAD, segSlot[r]);
                         if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
-                            cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
-                            cb.invokestatic(RT_INTERNAL, "vecGetF64Len", "(JJ" + SEG_DESC + "J)D");
+                            if (idxIsInt) {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecGetF64LenInt", "(JI" + SEG_DESC + "I)D");
+                            } else {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecGetF64Len", "(JJ" + SEG_DESC + "I)D");
+                            }
+                        } else if (idxIsInt) {
+                            cb.invokestatic(RT_INTERNAL, "vecGetF64SegInt", "(JI" + SEG_DESC + ")D");
                         } else {
                             cb.invokestatic(RT_INTERNAL, "vecGetF64Seg", "(JJ" + SEG_DESC + ")D");
                         }
                     } else {
+                        if (idxIsInt) cb.u1(OP_I2L);
                         cb.varOp(OP_ALOAD, rtSlot);
                         cb.invokestatic(RT_INTERNAL, "vecGetF64", "(JJ" + RT_DESC + ")D");
                     }
                 }
                 case VEC_SET_F64 -> {
                     int r = st.stack.get(st.stack.size() - 3).vtype().region();
+                    if (!emitSelfRecFast && r >= 0 && r < fn.numRegions && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
+                    boolean idxIsInt = st.stack.get(st.stack.size() - 2).vtype().kind() == TypeKind.I32;
                     int vecParam = (srcStack != null && srcStack.length >= 3) ? srcStack[srcStack.length - 3] : -1;
                     if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
                         cb.varOp(OP_ALOAD, segSlot[r]);
                         if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
-                            cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
-                            cb.invokestatic(RT_INTERNAL, "vecSetF64Len", "(JJD" + SEG_DESC + "J)V");
+                            if (idxIsInt) {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecSetF64LenInt", "(JID" + SEG_DESC + "I)V");
+                            } else {
+                                cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                                cb.invokestatic(RT_INTERNAL, "vecSetF64Len", "(JJD" + SEG_DESC + "I)V");
+                            }
+                        } else if (idxIsInt) {
+                            cb.invokestatic(RT_INTERNAL, "vecSetF64SegInt", "(JID" + SEG_DESC + ")V");
                         } else {
                             cb.invokestatic(RT_INTERNAL, "vecSetF64Seg", "(JJD" + SEG_DESC + ")V");
                         }
@@ -1306,14 +1623,26 @@ public final class JvmClassEmitter {
                 case VEC_GET_ELEM_REF -> {
                     int sz = module.structs.get((int) ins.arg0).byteSize;
                     int r = st.stack.get(st.stack.size() - 2).vtype().region();
+                    if (!emitSelfRecFast && r >= 0 && r < fn.numRegions && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
+                    boolean idxIsInt = st.stack.get(st.stack.size() - 1).vtype().kind() == TypeKind.I32;
                     int vecParam = (srcStack != null && srcStack.length >= 2) ? srcStack[srcStack.length - 2] : -1;
                     cb.pushInt(sz);
                     if (vecParam >= 0 && vecLenSlot[vecParam] >= 0) {
-                        cb.varOp(OP_LLOAD, vecLenSlot[vecParam]);
-                        cb.invokestatic(RT_INTERNAL, "vecGetElemRefLen", "(JJIJ)J");
+                        if (idxIsInt) {
+                            cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                            cb.invokestatic(RT_INTERNAL, "vecGetElemRefLenInt", "(JIII)J");
+                        } else {
+                            cb.varOp(OP_ILOAD, vecLenSlot[vecParam]);
+                            cb.invokestatic(RT_INTERNAL, "vecGetElemRefLen", "(JJII)J");
+                        }
                     } else if (r >= 0 && r < fn.numRegions && segSlot[r] >= 0) {
                         cb.varOp(OP_ALOAD, segSlot[r]);
-                        cb.invokestatic(RT_INTERNAL, "vecGetElemRefSeg", "(JJI" + SEG_DESC + ")J");
+                        if (idxIsInt) cb.invokestatic(RT_INTERNAL, "vecGetElemRefSegInt", "(JII" + SEG_DESC + ")J");
+                        else cb.invokestatic(RT_INTERNAL, "vecGetElemRefSeg", "(JJI" + SEG_DESC + ")J");
                     } else {
                         cb.varOp(OP_ALOAD, rtSlot);
                         cb.invokestatic(RT_INTERNAL, "vecGetElemRef", "(JJI" + RT_DESC + ")J");
@@ -1326,20 +1655,20 @@ public final class JvmClassEmitter {
                 }
                 case STR_CONCAT -> {
                     int r = (int) ins.arg0;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "strConcat", "(JJI" + RT_DESC + ")J");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, false);
                 }
                 case STR_LEN -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "strLen", "(J" + RT_DESC + ")J"); }
                 case STR_EQ -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "strEq", "(JJ" + RT_DESC + ")J"); }
                 case MAP_NEW -> {
                     int r = (int) ins.arg0;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.pushInt(ins.arg1);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "mapNew", "(II" + RT_DESC + ")J");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, false);
                 }
                 case MAP_SET -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "mapSet", "(JJJ" + RT_DESC + ")V"); }
                 case MAP_GET -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "mapGet", "(JJ" + RT_DESC + ")J"); }
@@ -1351,42 +1680,130 @@ public final class JvmClassEmitter {
                     int tag = ins.arg1 & 0xFF;
                     UnionDef ud = module.unions.get(uidx);
                     int srcSz = module.structs.get(ud.implStructs.get(tag)).byteSize;
-                    cb.varOp(OP_ILOAD, 2 * nParams + r);
+                    cb.varOp(OP_ILOAD, regionBaseSlot + r);
                     cb.pushInt(ud.byteSize);
                     cb.pushInt(tag);
                     cb.pushInt(srcSz);
                     cb.varOp(OP_ALOAD, rtSlot);
                     cb.invokestatic(RT_INTERNAL, "unionPack", "(JIIII" + RT_DESC + ")J");
-                    reloadSegIfHoisted(cb, fn, r, nParams, rtSlot, segSlot);
+                    reloadRegionState(cb, fn, r, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, false);
                 }
                 case UNION_TAG -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "unionTag", "(J" + RT_DESC + ")J"); }
                 case UNION_UNPACK -> { cb.pushLong(8L); cb.u1(OP_LADD); }
                 case INVOKE -> {
                     int calleeIdx = (int) ins.arg0;
-                    if (emitSelfRecFast && calleeIdx == fnIdx) {
-                        for (int r : accessedRegionList) cb.varOp(OP_ALOAD, segSlot[r]);
-                        for (int p : hoistedVecParamList) cb.varOp(OP_LLOAD, vecLenSlot[p]);
-                        cb.invokestatic(className, fastName, fastDesc);
+                    if (!emitSelfRecFast) {
+                        Set<Integer> flushed = null;
+                        for (int j = 0; j < ins.regionMap.length; j++) {
+                            int cr = ins.regionMap[j];
+                            if (cr >= 0 && cr < fn.numRegions && st.openVecs[cr] != null) {
+                                boolean calleeUses = !fnHasFastAbi[calleeIdx] || allFnAccessedRegionList.get(calleeIdx).contains(j);
+                                if (calleeUses) {
+                                    if (flushed == null) flushed = new HashSet<>();
+                                    if (flushed.add(cr)) {
+                                        cb.varOp(OP_ILOAD, regionBaseSlot + cr);
+                                        cb.varOp(OP_ALOAD, rtSlot);
+                                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    boolean callFast = false;
+                    int[] fastVecCallerSlots = null;
+                    if (fnHasFastAbi[calleeIdx]) {
+                        List<Integer> cAcc = allFnAccessedRegionList.get(calleeIdx);
+                        List<Integer> cVecs = allFnHoistedVecParams.get(calleeIdx);
+                        boolean ok = true;
+                        for (int cr : cAcc) {
+                            if (cr >= ins.regionMap.length) { ok = false; break; }
+                            int mr = ins.regionMap[cr];
+                            if (mr < 0 || mr >= segSlot.length || segSlot[mr] < 0) { ok = false; break; }
+                        }
+                        if (ok && !cVecs.isEmpty()) {
+                            int nCParams = module.functions.get(calleeIdx).paramTypes.size();
+                            if (srcStack == null || srcStack.length < nCParams) {
+                                ok = false;
+                            } else {
+                                fastVecCallerSlots = new int[cVecs.size()];
+                                int base = srcStack.length - nCParams;
+                                for (int k = 0; k < cVecs.size(); k++) {
+                                    int callerP = srcStack[base + cVecs.get(k)];
+                                    if (callerP < 0 || vecLenSlot[callerP] < 0) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    fastVecCallerSlots[k] = vecLenSlot[callerP];
+                                }
+                            }
+                        }
+                        callFast = ok;
+                    }
+                    if (callFast) {
+                        for (int cr : allFnAccessedRegionList.get(calleeIdx)) {
+                            cb.varOp(OP_ALOAD, segSlot[ins.regionMap[cr]]);
+                        }
+                        if (fastVecCallerSlots != null) {
+                            for (int vslot : fastVecCallerSlots) {
+                                cb.varOp(OP_ILOAD, vslot);
+                            }
+                        }
+                        cb.invokestatic(className, fnFastName[calleeIdx], fnFastDesc[calleeIdx]);
                     } else {
                         FunctionDef callee = module.functions.get(calleeIdx);
-                        for (int cr : ins.regionMap) cb.varOp(OP_ILOAD, 2 * nParams + cr);
+                        for (int cr : ins.regionMap) cb.varOp(OP_ILOAD, regionBaseSlot + cr);
                         cb.varOp(OP_ALOAD, rtSlot);
                         cb.invokestatic(className, "_gvm$" + callee.name, internalFnDesc(callee));
                         if (fnAllocates[calleeIdx]) {
                             Set<Integer> reloaded = new HashSet<>();
                             for (int cr : ins.regionMap) {
-                                if (reloaded.add(cr)) reloadSegIfHoisted(cb, fn, cr, nParams, rtSlot, segSlot);
+                                if (reloaded.add(cr)) {
+                                    reloadRegionState(cb, fn, cr, regionBaseSlot, rtSlot, segSlot, vecLenSlot, localJvmSlot, true);
+                                }
                             }
                         }
                     }
                 }
-                case RET -> cb.u1(fn.returnTypes.get(0).kind() == TypeKind.F64 ? OP_DRETURN : OP_LRETURN);
-                case RET_VOID -> cb.u1(OP_RETURN);
+                case RET -> {
+                    if (!emitSelfRecFast) {
+                        for (int r = 0; r < fn.numRegions; r++) {
+                            if (st.openVecs[r] != null) {
+                                cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                                cb.varOp(OP_ALOAD, rtSlot);
+                                cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                            }
+                        }
+                    }
+                    TypeKind rk = fn.returnTypes.get(0).kind();
+                    cb.u1(rk == TypeKind.I32 ? OP_IRETURN : (rk == TypeKind.F64 ? OP_DRETURN : OP_LRETURN));
+                }
+                case RET_VOID -> {
+                    if (!emitSelfRecFast) {
+                        for (int r = 0; r < fn.numRegions; r++) {
+                            if (st.openVecs[r] != null) {
+                                cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                                cb.varOp(OP_ALOAD, rtSlot);
+                                cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                            }
+                        }
+                    }
+                    cb.u1(OP_RETURN);
+                }
+                case PRINT_I32 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "printI32", "(I" + RT_DESC + ")V"); }
                 case PRINT_I64 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "printI64", "(J" + RT_DESC + ")V"); }
                 case PRINT_F64 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "printF64", "(D" + RT_DESC + ")V"); }
                 case PRINT_BOOL -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "printBool", "(J" + RT_DESC + ")V"); }
                 case PRINT_STR -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "printStr", "(J" + RT_DESC + ")V"); }
-                case PRINT_VEC_I64 -> { cb.varOp(OP_ALOAD, rtSlot); cb.invokestatic(RT_INTERNAL, "printVecI64", "(J" + RT_DESC + ")V"); }
+                case PRINT_VEC_I64 -> {
+                    int r = st.stack.get(st.stack.size() - 1).vtype().region();
+                    if (!emitSelfRecFast && r >= 0 && r < fn.numRegions && st.openVecs[r] != null) {
+                        cb.varOp(OP_ILOAD, regionBaseSlot + r);
+                        cb.varOp(OP_ALOAD, rtSlot);
+                        cb.invokestatic(RT_INTERNAL, "vecFlushLen", "(I" + RT_DESC + ")V");
+                    }
+                    cb.varOp(OP_ALOAD, rtSlot);
+                    cb.invokestatic(RT_INTERNAL, "printVecI64", "(J" + RT_DESC + ")V");
+                }
             }
             pc++;
         }
@@ -1409,15 +1826,30 @@ public final class JvmClassEmitter {
         }
     }
 
-    // Only arena regions (fn.arenaRegion) can grow & relocate their backing MemorySegment.
-    // Scratch stacks S0..S31 have fixed virtual segments, so segSlot[r] stays loop-invariant!
-    private void reloadSegIfHoisted(CodeBuf cb, FunctionDef fn, int r, int nParams, int rtSlot, int[] segSlot) {
-        if (r >= 0 && r == fn.arenaRegion && r < segSlot.length && segSlot[r] >= 0) {
+    // Reloads hoisted ByteBuffer (for growable arena regions) and hoisted int vecLen (when vectors on region r may grow).
+    private void reloadRegionState(
+            CodeBuf cb, FunctionDef fn, int r, int regionBaseSlot, int rtSlot,
+            int[] segSlot, int[] vecLenSlot, int[] localJvmSlot, boolean reloadVecLens
+    ) {
+        if (r < 0 || r >= segSlot.length || segSlot[r] < 0) return;
+        if (r == fn.arenaRegion) {
             cb.varOp(OP_ALOAD, rtSlot);
             cb.getfield(RT_INTERNAL, "stacks", "[" + SEG_DESC);
-            cb.varOp(OP_ILOAD, 2 * nParams + r);
+            cb.varOp(OP_ILOAD, regionBaseSlot + r);
             cb.u1(OP_AALOAD);
             cb.varOp(OP_ASTORE, segSlot[r]);
+        }
+        if (reloadVecLens) {
+            for (int p = 0; p < vecLenSlot.length; p++) {
+                if (vecLenSlot[p] >= 0 && fn.paramTypes.get(p).region() == r) {
+                    cb.varOp(OP_ALOAD, segSlot[r]);
+                    cb.varOp(OP_LLOAD, localJvmSlot[p]);
+                    cb.u1(OP_L2I);
+                    cb.invokevirtual("java/nio/ByteBuffer", "getLong", "(I)J");
+                    cb.u1(OP_L2I);
+                    cb.varOp(OP_ISTORE, vecLenSlot[p]);
+                }
+            }
         }
     }
 
@@ -1508,6 +1940,7 @@ public final class JvmClassEmitter {
         for (int i = 0; i < fn.paramTypes.size(); i++) {
             String pd = paramDescs.get(i);
             if (marshaledSlots.containsKey(i)) cb.varOp(OP_LLOAD, marshaledSlots.get(i));
+            else if (pd.equals("I")) cb.varOp(OP_ILOAD, inSlots[i]);
             else if (pd.equals("J")) cb.varOp(OP_LLOAD, inSlots[i]);
             else if (pd.equals("D")) cb.varOp(OP_DLOAD, inSlots[i]);
             else if (pd.equals("Z")) { cb.varOp(OP_ILOAD, inSlots[i]); cb.u1(OP_I2L); }
@@ -1528,8 +1961,8 @@ public final class JvmClassEmitter {
                 }
             } else if (!markedRegions.isEmpty()) {
                 retLocal = nextSlot;
-                nextSlot += 2;
-                cb.varOp(retVt.kind() == TypeKind.F64 ? OP_DSTORE : OP_LSTORE, retLocal);
+                nextSlot += (retVt.kind() == TypeKind.I32 ? 1 : 2);
+                cb.varOp(retVt.kind() == TypeKind.I32 ? OP_ISTORE : (retVt.kind() == TypeKind.F64 ? OP_DSTORE : OP_LSTORE), retLocal);
             }
         }
 
@@ -1544,6 +1977,9 @@ public final class JvmClassEmitter {
         } else if (retVt.isRef()) {
             if (retLocal >= 0) cb.varOp(OP_ALOAD, retLocal);
             cb.u1(OP_ARETURN);
+        } else if (retVt.kind() == TypeKind.I32) {
+            if (retLocal >= 0) cb.varOp(OP_ILOAD, retLocal);
+            cb.u1(OP_IRETURN);
         } else if (retVt.kind() == TypeKind.F64) {
             if (retLocal >= 0) cb.varOp(OP_DLOAD, retLocal);
             cb.u1(OP_DRETURN);
@@ -1577,6 +2013,7 @@ public final class JvmClassEmitter {
         ValueType retVt = fn.returnTypes.isEmpty() ? ValueType.voidType() : fn.returnTypes.get(0);
         String retDesc = switch (retVt.kind()) {
             case VOID -> "V";
+            case I32 -> "I";
             case F64 -> "D";
             case BOOL -> "Z";
             default -> "J"; // I64 or off-heap arena handle (ref)
@@ -1586,6 +2023,7 @@ public final class JvmClassEmitter {
         paramDescs.add(ARENA_DESC);
         for (ValueType pt : fn.paramTypes) {
             String pd = switch (pt.kind()) {
+                case I32 -> "I";
                 case F64 -> "D";
                 case BOOL -> "Z";
                 default -> "J"; // I64 or validated arena handle (ref)
@@ -1627,6 +2065,8 @@ public final class JvmClassEmitter {
                 cb.varOp(OP_ALOAD, 0);
                 cb.varOp(OP_LLOAD, slot);
                 cb.invokevirtual(ARENA_INTERNAL, "validateRef", "(J)J");
+            } else if (pt.kind() == TypeKind.I32) {
+                cb.varOp(OP_ILOAD, slot);
             } else if (pt.kind() == TypeKind.F64) {
                 cb.varOp(OP_DLOAD, slot);
             } else if (pt.kind() == TypeKind.BOOL) {
@@ -1645,7 +2085,9 @@ public final class JvmClassEmitter {
         cb.varOp(OP_ALOAD, rtSlot);
         cb.invokestatic(className, "_gvm$" + fn.name, internalFnDesc(fn));
 
-        if (retVt.kind() == TypeKind.F64) {
+        if (retVt.kind() == TypeKind.I32) {
+            cb.varOp(OP_ISTORE, retSlot);
+        } else if (retVt.kind() == TypeKind.F64) {
             cb.varOp(OP_DSTORE, retSlot);
         } else if (retVt.kind() != TypeKind.VOID) {
             cb.varOp(OP_LSTORE, retSlot);
@@ -1659,6 +2101,9 @@ public final class JvmClassEmitter {
 
         if (retVt.kind() == TypeKind.VOID) {
             cb.u1(OP_RETURN);
+        } else if (retVt.kind() == TypeKind.I32) {
+            cb.varOp(OP_ILOAD, retSlot);
+            cb.u1(OP_IRETURN);
         } else if (retVt.kind() == TypeKind.F64) {
             cb.varOp(OP_DLOAD, retSlot);
             cb.u1(OP_DRETURN);
@@ -1698,31 +2143,68 @@ public final class JvmClassEmitter {
         ));
 
         // Optimization #4: Zero-branch fast bridge `<javaName>$pooled` for GvmScopeOptimizer-owned local pooled arenas
-        // (skips isAutoManaged check, validateRef, and try/finally leave — 100% C2-inlined!)
+        // (skips isAutoManaged check, validateRef, and try/finally leave — 100% C2-inlined!).
+        // For pure arena methods accessing only the arena region, call `_gvm$fn$fast` directly with `arena.pooledSegment()`!
+        int fnIdx = module.functions.indexOf(fn);
+        boolean directPureFast = fnIdx >= 0 && fnHasFastAbi[fnIdx]
+                && (allFnAccessedRegionList.get(fnIdx).isEmpty()
+                || (allFnAccessedRegionList.get(fnIdx).size() == 1
+                && allFnAccessedRegionList.get(fnIdx).get(0) == fn.arenaRegion));
         CodeBuf fb = new CodeBuf(cp);
-        int fRtSlot = nextSlot; // reuse free local slot
-        fb.varOp(OP_ALOAD, 0);
-        fb.invokevirtual(ARENA_INTERNAL, "pooledRuntime", "()" + RT_DESC);
-        fb.varOp(OP_ASTORE, fRtSlot);
-        for (int i = 0; i < fn.paramTypes.size(); i++) {
-            ValueType pt = fn.paramTypes.get(i);
-            int slot = inSlots[i + 1];
-            if (pt.kind() == TypeKind.F64) fb.varOp(OP_DLOAD, slot);
-            else if (pt.kind() == TypeKind.BOOL) { fb.varOp(OP_ILOAD, slot); fb.u1(OP_I2L); }
-            else fb.varOp(OP_LLOAD, slot);
-        }
-        for (int r = 0; r < fn.numRegions; r++) {
-            if (r == fn.arenaRegion) {
+        int fTmpSlot = nextSlot; // reuse free local slot
+        if (directPureFast) {
+            boolean needsSeg = !allFnAccessedRegionList.get(fnIdx).isEmpty();
+            if (needsSeg) {
                 fb.varOp(OP_ALOAD, 0);
-                fb.invokevirtual(ARENA_INTERNAL, "pooledStackId", "()I");
-            } else {
-                fb.pushInt(r - 1);
+                fb.invokevirtual(ARENA_INTERNAL, "pooledSegment", "()" + SEG_DESC);
+                fb.varOp(OP_ASTORE, fTmpSlot);
             }
+            for (int i = 0; i < fn.paramTypes.size(); i++) {
+                ValueType pt = fn.paramTypes.get(i);
+                int slot = inSlots[i + 1];
+                if (pt.kind() == TypeKind.I32) fb.varOp(OP_ILOAD, slot);
+                else if (pt.kind() == TypeKind.F64) fb.varOp(OP_DLOAD, slot);
+                else if (pt.kind() == TypeKind.BOOL) { fb.varOp(OP_ILOAD, slot); fb.u1(OP_I2L); }
+                else fb.varOp(OP_LLOAD, slot);
+            }
+            if (needsSeg) {
+                fb.varOp(OP_ALOAD, fTmpSlot);
+            }
+            for (int vp : allFnHoistedVecParams.get(fnIdx)) {
+                fb.varOp(OP_ALOAD, fTmpSlot);
+                fb.varOp(OP_LLOAD, inSlots[vp + 1]);
+                fb.u1(OP_L2I);
+                fb.invokevirtual("java/nio/ByteBuffer", "getLong", "(I)J");
+                fb.u1(OP_L2I);
+            }
+            fb.invokestatic(className, fnFastName[fnIdx], fnFastDesc[fnIdx]);
+        } else {
+            fb.varOp(OP_ALOAD, 0);
+            fb.invokevirtual(ARENA_INTERNAL, "pooledRuntime", "()" + RT_DESC);
+            fb.varOp(OP_ASTORE, fTmpSlot);
+            for (int i = 0; i < fn.paramTypes.size(); i++) {
+                ValueType pt = fn.paramTypes.get(i);
+                int slot = inSlots[i + 1];
+                if (pt.kind() == TypeKind.I32) fb.varOp(OP_ILOAD, slot);
+                else if (pt.kind() == TypeKind.F64) fb.varOp(OP_DLOAD, slot);
+                else if (pt.kind() == TypeKind.BOOL) { fb.varOp(OP_ILOAD, slot); fb.u1(OP_I2L); }
+                else fb.varOp(OP_LLOAD, slot);
+            }
+            for (int r = 0; r < fn.numRegions; r++) {
+                if (r == fn.arenaRegion) {
+                    fb.varOp(OP_ALOAD, 0);
+                    fb.invokevirtual(ARENA_INTERNAL, "pooledStackId", "()I");
+                } else {
+                    fb.pushInt(r - 1);
+                }
+            }
+            fb.varOp(OP_ALOAD, fTmpSlot);
+            fb.invokestatic(className, "_gvm$" + fn.name, internalFnDesc(fn));
         }
-        fb.varOp(OP_ALOAD, fRtSlot);
-        fb.invokestatic(className, "_gvm$" + fn.name, internalFnDesc(fn));
         if (retVt.kind() == TypeKind.VOID) {
             fb.u1(OP_RETURN);
+        } else if (retVt.kind() == TypeKind.I32) {
+            fb.u1(OP_IRETURN);
         } else if (retVt.kind() == TypeKind.F64) {
             fb.u1(OP_DRETURN);
         } else if (retVt.kind() == TypeKind.BOOL) {
@@ -1744,7 +2226,7 @@ public final class JvmClassEmitter {
                 bridgeDesc,
                 fb.toBytes(),
                 Math.max(16, fn.paramTypes.size() * 2 + fn.numRegions + 6),
-                fRtSlot + 2
+                fTmpSlot + 2
         ));
     }
 
@@ -1757,6 +2239,7 @@ public final class JvmClassEmitter {
         List<String> userParams = new ArrayList<>();
         for (ValueType pt : fn.paramTypes) {
             userParams.add(switch (pt.kind()) {
+                case I32 -> "I";
                 case F64 -> "D";
                 case BOOL -> "Z";
                 default -> "J";
@@ -1783,7 +2266,7 @@ public final class JvmClassEmitter {
         for (int i = 0; i < userParams.size(); i++) {
             String pd = userParams.get(i);
             if (pd.equals("D")) cb.varOp(OP_DLOAD, inSlots[i]);
-            else if (pd.equals("Z")) cb.varOp(OP_ILOAD, inSlots[i]);
+            else if (pd.equals("Z") || pd.equals("I")) cb.varOp(OP_ILOAD, inSlots[i]);
             else cb.varOp(OP_LLOAD, inSlots[i]);
         }
         cb.invokestatic(className, javaName, staticArenaDesc);
@@ -1813,6 +2296,7 @@ public final class JvmClassEmitter {
         ValueType retVt = fn.returnTypes.isEmpty() ? ValueType.voidType() : fn.returnTypes.get(0);
         String retDesc = switch (retVt.kind()) {
             case VOID -> "V";
+            case I32 -> "I";
             case F64 -> "D";
             case BOOL -> "Z";
             default -> "J";
@@ -1820,6 +2304,7 @@ public final class JvmClassEmitter {
         List<String> extraParams = new ArrayList<>();
         for (int i = 1; i < fn.paramTypes.size(); i++) {
             extraParams.add(switch (fn.paramTypes.get(i).kind()) {
+                case I32 -> "I";
                 case F64 -> "D";
                 case BOOL -> "Z";
                 default -> "J";
@@ -1843,14 +2328,14 @@ public final class JvmClassEmitter {
         for (int i = 0; i < extraParams.size(); i++) {
             String pd = extraParams.get(i);
             if (pd.equals("D")) cb.varOp(OP_DLOAD, inSlots[i]);
-            else if (pd.equals("Z")) cb.varOp(OP_ILOAD, inSlots[i]);
+            else if (pd.equals("Z") || pd.equals("I")) cb.varOp(OP_ILOAD, inSlots[i]);
             else cb.varOp(OP_LLOAD, inSlots[i]);
         }
         cb.invokestatic(className, javaName, staticArenaDesc);
 
         if (retDesc.equals("V")) cb.u1(OP_RETURN);
         else if (retDesc.equals("D")) cb.u1(OP_DRETURN);
-        else if (retDesc.equals("Z")) cb.u1(OP_IRETURN);
+        else if (retDesc.equals("Z") || retDesc.equals("I")) cb.u1(OP_IRETURN);
         else cb.u1(OP_LRETURN);
 
         methods.add(new MethodRec(
@@ -1861,5 +2346,799 @@ public final class JvmClassEmitter {
                 Math.max(8, extraParams.size() * 2 + 6),
                 nextSlot + 2
         ));
+    }
+
+    /**
+     * General-purpose GVM-IR counted-loop specialization pass (Loop Versioning / Induction Variable Narrowing).
+     *
+     * Runs in 3 stages (immediately re-verified by `Verifier.verifyModule`):
+     * 1. Outer-to-inner static constant-bounded loops: zero guard, zero slow-loop copy (rewritten in-place to `I32`).
+     * 2. Innermost counted loops (including loop-carried small-step `I64` index/counter locals): single-branch bitmask
+     *    range guard `((v1 | v2 | ...) >>> shift) == 0` + fast `I32` loop + exact 64-bit fallback loop.
+     * 3. Bounded-size outer counted loops wrapping already-narrowed inner `I32` loops (e.g. CSR `for (r = 0; r < n; r++)`).
+     */
+    private static final class LoopOptimizer {
+        private static final int SHIFT_ADD = 28; // max = 2^28 - 1 = 268,435,455
+        private static final int SHIFT_MUL = 15; // max = 2^15 - 1 = 32,767
+        private static final int MAX_VERSIONED_BODY_INS = 100;
+
+        private record CountedLoop(
+                int pcH, int pcStep, int pcJump, int iv,
+                int limLoc, long limConst, boolean isLe,
+                int stepKind, long stepConst, int stepLoc,
+                Set<Integer> invNarrow, Set<Integer> derivedNarrow, Set<Integer> loopCarriedNarrow,
+                List<Instruction> fastBody, List<Integer> fastBodyTargetMap,
+                int guardShift, boolean staticInPlace, boolean ivLiveOut
+        ) {}
+
+        static void optimizeModule(Module module) {
+            for (FunctionDef fn : module.functions) {
+                optimizeFunction(module, fn);
+            }
+        }
+
+        private static void optimizeFunction(Module module, FunctionDef fn) {
+            if (fn.code.size() < 10) return;
+            Map<Integer, Long> knownBoundedI32 = new HashMap<>();
+
+            // Stage 1: Outer-to-inner static constant-bounded loops (zero guard, zero slow copy, in-place)
+            for (int round = 0; round < 3; round++) {
+                if (!runPass(module, fn, true, true, knownBoundedI32)) break;
+            }
+
+            // Stage 2: Innermost guarded counted loops (with single-branch bitmask guard & loop-carried index narrowing)
+            runPass(module, fn, false, false, knownBoundedI32);
+
+            // Stage 3: Outer guarded counted loops wrapping already-narrowed inner loops (bounded size to avoid bloat)
+            runPass(module, fn, false, true, knownBoundedI32);
+        }
+
+        private static boolean runPass(
+                Module module, FunctionDef fn, boolean staticOnly, boolean allowInnerLoops,
+                Map<Integer, Long> knownBoundedI32
+        ) {
+            Map<Integer, FrameState> states = Verifier.analyzeFunction(module, fn);
+            List<CountedLoop> loops = findCountedLoops(fn, states, staticOnly, allowInnerLoops, knownBoundedI32);
+            if (loops.isEmpty()) return false;
+
+            loops.sort(Comparator.comparingInt(CountedLoop::pcH));
+            Map<Integer, CountedLoop> loopByHeader = new HashMap<>();
+            for (CountedLoop lp : loops) loopByHeader.put(lp.pcH, lp);
+
+            int origLen = fn.code.size();
+            int[] origToNewStart = new int[origLen + 1];
+            Arrays.fill(origToNewStart, -1);
+
+            List<Instruction> out = new ArrayList<>(origLen + loops.size() * 48);
+            List<int[]> origJumpPatches = new ArrayList<>();
+
+            int pc = 0;
+            while (pc < origLen) {
+                CountedLoop lp = loopByHeader.get(pc);
+                if (lp == null) {
+                    origToNewStart[pc] = out.size();
+                    Instruction ins = copyIns(fn.code.get(pc));
+                    if (ins.op == Op.JMP || ins.op == Op.JMP_IF_FALSE) {
+                        origJumpPatches.add(new int[]{out.size(), (int) ins.arg0});
+                    }
+                    out.add(ins);
+                    pc++;
+                    continue;
+                }
+
+                origToNewStart[lp.pcH] = out.size();
+
+                Map<Integer, Integer> shadow = new HashMap<>();
+                int iv32 = allocI32Local(fn);
+                shadow.put(lp.iv, iv32);
+                if (lp.staticInPlace) {
+                    knownBoundedI32.put(iv32, lp.limConst);
+                }
+                int lim32 = -1;
+                if (lp.limLoc >= 0) lim32 = shadow.computeIfAbsent(lp.limLoc, k -> allocI32Local(fn));
+                int step32 = -1;
+                if (lp.stepKind == 1 || lp.stepKind == 2) step32 = allocI32Local(fn);
+                List<Integer> invSorted = new ArrayList<>(lp.invNarrow);
+                Collections.sort(invSorted);
+                for (int v : invSorted) shadow.computeIfAbsent(v, k -> allocI32Local(fn));
+                List<Integer> derSorted = new ArrayList<>(lp.derivedNarrow);
+                Collections.sort(derSorted);
+                for (int d : derSorted) shadow.computeIfAbsent(d, k -> allocI32Local(fn));
+                List<Integer> lcSorted = new ArrayList<>(lp.loopCarriedNarrow);
+                Collections.sort(lcSorted);
+                for (int lc : lcSorted) shadow.computeIfAbsent(lc, k -> allocI32Local(fn));
+
+                List<Integer> guardFailJumps = new ArrayList<>();
+                if (!lp.staticInPlace) {
+                    // Single-branch combined bitmask range guard: ((v1 | v2 | ... | vk) >>> shift) == 0L
+                    LinkedHashSet<Integer> toGuard = new LinkedHashSet<>();
+                    toGuard.add(lp.iv);
+                    if (lp.limLoc >= 0) toGuard.add(lp.limLoc);
+                    toGuard.addAll(invSorted);
+                    toGuard.addAll(lcSorted);
+
+                    boolean pushed = false;
+                    for (int v : toGuard) {
+                        out.add(new Instruction(Op.LOAD_LOCAL, v, 0, null));
+                        if (pushed) out.add(new Instruction(Op.BOR, 0, 0, null));
+                        pushed = true;
+                    }
+                    if (lp.stepKind == 1) {
+                        out.add(new Instruction(Op.LOAD_LOCAL, lp.stepLoc, 0, null));
+                        out.add(new Instruction(Op.PUSH_I64, 1L, 0, null));
+                        out.add(new Instruction(Op.SUB, 0, 0, null));
+                        if (pushed) out.add(new Instruction(Op.BOR, 0, 0, null));
+                        pushed = true;
+                    }
+                    if (pushed) {
+                        out.add(new Instruction(Op.PUSH_I64, lp.guardShift, 0, null));
+                        out.add(new Instruction(Op.USHR, 0, 0, null));
+                        out.add(new Instruction(Op.PUSH_I64, 0L, 0, null));
+                        out.add(new Instruction(Op.EQ, 0, 0, null));
+                        guardFailJumps.add(out.size());
+                        out.add(new Instruction(Op.JMP_IF_FALSE, 0, 0, null));
+                    }
+                    if (lp.stepKind == 2) {
+                        int stepShift = Math.max(1, lp.guardShift - 3); // stepConst <= 8 -> step <= 2^guardShift
+                        out.add(new Instruction(Op.LOAD_LOCAL, lp.stepLoc, 0, null));
+                        out.add(new Instruction(Op.PUSH_I64, 1L, 0, null));
+                        out.add(new Instruction(Op.SUB, 0, 0, null));
+                        out.add(new Instruction(Op.PUSH_I64, stepShift, 0, null));
+                        out.add(new Instruction(Op.USHR, 0, 0, null));
+                        out.add(new Instruction(Op.PUSH_I64, 0L, 0, null));
+                        out.add(new Instruction(Op.EQ, 0, 0, null));
+                        guardFailJumps.add(out.size());
+                        out.add(new Instruction(Op.JMP_IF_FALSE, 0, 0, null));
+                    }
+                }
+
+                emitI64ToI32Copy(out, lp.iv, iv32);
+                if (lp.limLoc >= 0 && lp.limLoc != lp.iv) emitI64ToI32Copy(out, lp.limLoc, lim32);
+                if (lp.stepKind == 1) {
+                    emitI64ToI32Copy(out, lp.stepLoc, step32);
+                } else if (lp.stepKind == 2) {
+                    out.add(new Instruction(Op.LOAD_LOCAL, lp.stepLoc, 0, null));
+                    out.add(new Instruction(Op.I64_TO_I32, 0, 0, null));
+                    out.add(new Instruction(Op.PUSH_I32, (int) lp.stepConst, 0, null));
+                    out.add(new Instruction(Op.I32_MUL, 0, 0, null));
+                    out.add(new Instruction(Op.STORE_LOCAL, step32, 0, null));
+                }
+                for (int v : invSorted) {
+                    if (v != lp.iv && v != lp.limLoc) emitI64ToI32Copy(out, v, shadow.get(v));
+                }
+                for (int lc : lcSorted) {
+                    emitI64ToI32Copy(out, lc, shadow.get(lc));
+                }
+
+                int fastHeaderPc = out.size();
+                out.add(new Instruction(Op.LOAD_LOCAL, iv32, 0, null));
+                if (lp.limLoc >= 0) out.add(new Instruction(Op.LOAD_LOCAL, lim32, 0, null));
+                else out.add(new Instruction(Op.PUSH_I32, (int) lp.limConst, 0, null));
+                out.add(new Instruction(lp.isLe ? Op.I32_LE : Op.I32_LT, 0, 0, null));
+                int fastExitJumpSite = out.size();
+                out.add(new Instruction(Op.JMP_IF_FALSE, 0, 0, null));
+
+                int bodyOrigStart = lp.pcH + 4;
+                int bodyOrigEnd = lp.pcStep;
+                int[] bodyOrigToFast = new int[bodyOrigEnd - bodyOrigStart + 2];
+                Arrays.fill(bodyOrigToFast, -1);
+
+                List<int[]> fastInternalJumps = new ArrayList<>();
+                for (int i = 0; i < lp.fastBody.size(); i++) {
+                    int origPc = lp.fastBodyTargetMap.get(i);
+                    if (origPc >= bodyOrigStart && origPc < bodyOrigEnd && bodyOrigToFast[origPc - bodyOrigStart] < 0) {
+                        bodyOrigToFast[origPc - bodyOrigStart] = out.size();
+                    }
+                    Instruction ins = copyIns(lp.fastBody.get(i));
+                    if ((ins.op == Op.LOAD_LOCAL || ins.op == Op.STORE_LOCAL) && ins.arg0 < 0) {
+                        ins.arg0 = shadow.get((int) (-ins.arg0 - 1));
+                    }
+                    if (ins.op == Op.JMP || ins.op == Op.JMP_IF_FALSE) {
+                        fastInternalJumps.add(new int[]{out.size(), (int) ins.arg0});
+                    }
+                    out.add(ins);
+                }
+
+                int fastStepPc = out.size();
+                out.add(new Instruction(Op.LOAD_LOCAL, iv32, 0, null));
+                if (lp.stepKind == 0) out.add(new Instruction(Op.PUSH_I32, (int) lp.stepConst, 0, null));
+                else out.add(new Instruction(Op.LOAD_LOCAL, step32, 0, null));
+                out.add(new Instruction(Op.I32_ADD, 0, 0, null));
+                out.add(new Instruction(Op.STORE_LOCAL, iv32, 0, null));
+                out.add(new Instruction(Op.JMP, fastHeaderPc, 0, null));
+
+                int fastExitPc = out.size();
+                out.get(fastExitJumpSite).arg0 = fastExitPc;
+                if (lp.ivLiveOut || !lp.staticInPlace) {
+                    out.add(new Instruction(Op.LOAD_LOCAL, iv32, 0, null));
+                    out.add(new Instruction(Op.I32_TO_I64, 0, 0, null));
+                    out.add(new Instruction(Op.STORE_LOCAL, lp.iv, 0, null));
+                }
+                for (int lc : lcSorted) {
+                    out.add(new Instruction(Op.LOAD_LOCAL, shadow.get(lc), 0, null));
+                    out.add(new Instruction(Op.I32_TO_I64, 0, 0, null));
+                    out.add(new Instruction(Op.STORE_LOCAL, lc, 0, null));
+                }
+
+                int origExit = lp.pcJump + 1;
+                for (int[] jp : fastInternalJumps) {
+                    int origT = jp[1];
+                    if (origT == lp.pcStep) out.get(jp[0]).arg0 = fastStepPc;
+                    else if (origT == origExit) out.get(jp[0]).arg0 = fastExitPc;
+                    else out.get(jp[0]).arg0 = bodyOrigToFast[origT - bodyOrigStart];
+                }
+
+                if (!lp.staticInPlace) {
+                    int skipSlowJumpSite = out.size();
+                    out.add(new Instruction(Op.JMP, 0, 0, null));
+
+                    int slowLoopStart = out.size();
+                    for (int site : guardFailJumps) out.get(site).arg0 = slowLoopStart;
+                    int[] slowOrigToNew = new int[lp.pcJump - lp.pcH + 1];
+                    List<int[]> slowInternalJumps = new ArrayList<>();
+                    for (int k = lp.pcH; k <= lp.pcJump; k++) {
+                        slowOrigToNew[k - lp.pcH] = out.size();
+                        Instruction ins = copyIns(fn.code.get(k));
+                        if (ins.op == Op.JMP || ins.op == Op.JMP_IF_FALSE) {
+                            int origT = (int) ins.arg0;
+                            if (origT >= lp.pcH && origT <= lp.pcJump) slowInternalJumps.add(new int[]{out.size(), origT});
+                            else origJumpPatches.add(new int[]{out.size(), origT});
+                        }
+                        out.add(ins);
+                    }
+                    for (int[] jp : slowInternalJumps) out.get(jp[0]).arg0 = slowOrigToNew[jp[1] - lp.pcH];
+                    origJumpPatches.add(new int[]{skipSlowJumpSite, origExit});
+                }
+                pc = origExit;
+            }
+            origToNewStart[origLen] = out.size();
+            for (int[] jp : origJumpPatches) out.get(jp[0]).arg0 = origToNewStart[jp[1]];
+            fn.code.clear();
+            fn.code.addAll(out);
+            return true;
+        }
+
+        private static int allocI32Local(FunctionDef fn) {
+            int idx = fn.localTypes.size();
+            fn.localTypes.add(ValueType.i32());
+            return idx;
+        }
+
+        private static void emitI64ToI32Copy(List<Instruction> out, int srcI64, int dstI32) {
+            out.add(new Instruction(Op.LOAD_LOCAL, srcI64, 0, null));
+            out.add(new Instruction(Op.I64_TO_I32, 0, 0, null));
+            out.add(new Instruction(Op.STORE_LOCAL, dstI32, 0, null));
+        }
+
+        private static Instruction copyIns(Instruction src) {
+            return new Instruction(src.op, src.arg0, src.arg1, src.regionMap.length == 0 ? null : src.regionMap.clone());
+        }
+
+        private static List<CountedLoop> findCountedLoops(
+                FunctionDef fn, Map<Integer, FrameState> states,
+                boolean staticOnly, boolean allowInnerLoops, Map<Integer, Long> knownBoundedI32
+        ) {
+            int n = fn.code.size();
+            List<int[]> candidates = new ArrayList<>();
+            for (int pcJump = 0; pcJump < n; pcJump++) {
+                Instruction jmp = fn.code.get(pcJump);
+                if (jmp.op != Op.JMP) continue;
+                int pcH = (int) jmp.arg0;
+                if (pcH < 0 || pcH >= pcJump - 7) continue;
+                candidates.add(new int[]{pcH, pcJump});
+            }
+            // Outer-to-inner for static in-place passes; inner-to-outer for guarded passes
+            if (staticOnly) {
+                candidates.sort((a, b) -> a[0] != b[0] ? Integer.compare(a[0], b[0]) : Integer.compare(b[1], a[1]));
+            } else {
+                candidates.sort(Comparator.comparingInt(a -> a[1] - a[0]));
+            }
+
+            List<CountedLoop> found = new ArrayList<>();
+            boolean[] covered = new boolean[n];
+            for (int[] c : candidates) {
+                int pcH = c[0], pcJump = c[1];
+                boolean overlap = false;
+                for (int k = pcH; k <= pcJump; k++) if (covered[k]) { overlap = true; break; }
+                if (overlap) continue;
+                CountedLoop lp = tryMatchCountedLoop(fn, states, pcH, pcJump, staticOnly, allowInnerLoops, knownBoundedI32);
+                if (lp != null) {
+                    found.add(lp);
+                    for (int k = pcH; k <= pcJump; k++) covered[k] = true;
+                }
+            }
+            return found;
+        }
+
+        private static CountedLoop tryMatchCountedLoop(
+                FunctionDef fn, Map<Integer, FrameState> states, int pcH, int pcJump,
+                boolean staticOnly, boolean allowInnerLoops, Map<Integer, Long> knownBoundedI32
+        ) {
+            int n = fn.code.size();
+            int pcExit = pcJump + 1;
+            long maxAddBound = (1L << SHIFT_ADD) - 1L;
+            Instruction h0 = fn.code.get(pcH), h1 = fn.code.get(pcH + 1), h2 = fn.code.get(pcH + 2), h3 = fn.code.get(pcH + 3);
+            if (h0.op != Op.LOAD_LOCAL) return null;
+            int iv = (int) h0.arg0;
+            if (fn.localTypes.get(iv).kind() != TypeKind.I64) return null;
+            int limLoc = -1;
+            long limConst = 0;
+            if (h1.op == Op.LOAD_LOCAL) {
+                if (staticOnly) return null;
+                limLoc = (int) h1.arg0;
+                if (fn.localTypes.get(limLoc).kind() != TypeKind.I64) return null;
+            } else if (h1.op == Op.PUSH_I64 && h1.arg0 >= 0 && h1.arg0 <= maxAddBound) {
+                limConst = h1.arg0;
+            } else return null;
+            if (h2.op != Op.LT && h2.op != Op.LE) return null;
+            boolean isLe = (h2.op == Op.LE);
+            if (h3.op != Op.JMP_IF_FALSE || (int) h3.arg0 != pcExit) return null;
+
+            int pcStep = -1, stepKind = -1, stepLoc = -1;
+            long stepConst = 0;
+            if (pcJump - 4 >= pcH + 4
+                    && fn.code.get(pcJump - 4).op == Op.LOAD_LOCAL && (int) fn.code.get(pcJump - 4).arg0 == iv
+                    && fn.code.get(pcJump - 2).op == Op.ADD
+                    && fn.code.get(pcJump - 1).op == Op.STORE_LOCAL && (int) fn.code.get(pcJump - 1).arg0 == iv) {
+                Instruction s1 = fn.code.get(pcJump - 3);
+                if (s1.op == Op.PUSH_I64 && s1.arg0 >= 1 && s1.arg0 <= 127) {
+                    pcStep = pcJump - 4; stepKind = 0; stepConst = s1.arg0;
+                } else if (!staticOnly && s1.op == Op.LOAD_LOCAL && fn.localTypes.get((int) s1.arg0).kind() == TypeKind.I64) {
+                    pcStep = pcJump - 4; stepKind = 1; stepLoc = (int) s1.arg0;
+                }
+            } else if (!staticOnly && pcJump - 6 >= pcH + 4
+                    && fn.code.get(pcJump - 6).op == Op.LOAD_LOCAL && (int) fn.code.get(pcJump - 6).arg0 == iv
+                    && fn.code.get(pcJump - 3).op == Op.MUL
+                    && fn.code.get(pcJump - 2).op == Op.ADD
+                    && fn.code.get(pcJump - 1).op == Op.STORE_LOCAL && (int) fn.code.get(pcJump - 1).arg0 == iv) {
+                Instruction m0 = fn.code.get(pcJump - 5), m1 = fn.code.get(pcJump - 4);
+                if (m0.op == Op.PUSH_I64 && m0.arg0 >= 1 && m0.arg0 <= 8
+                        && m1.op == Op.LOAD_LOCAL && fn.localTypes.get((int) m1.arg0).kind() == TypeKind.I64) {
+                    pcStep = pcJump - 6; stepKind = 2; stepConst = m0.arg0; stepLoc = (int) m1.arg0;
+                } else if (m1.op == Op.PUSH_I64 && m1.arg0 >= 1 && m1.arg0 <= 8
+                        && m0.op == Op.LOAD_LOCAL && fn.localTypes.get((int) m0.arg0).kind() == TypeKind.I64) {
+                    pcStep = pcJump - 6; stepKind = 2; stepConst = m1.arg0; stepLoc = (int) m0.arg0;
+                }
+            }
+            if (pcStep < 0) return null;
+            if (!staticOnly && (pcStep - (pcH + 4)) > MAX_VERSIONED_BODY_INS) return null;
+
+            boolean hasInnerLoop = false;
+            boolean headerTargetedOutside = false;
+            Set<Integer> jumpTargets = new HashSet<>();
+            for (int i = 0; i < n; i++) {
+                Instruction ins = fn.code.get(i);
+                if (ins.op != Op.JMP && ins.op != Op.JMP_IF_FALSE) continue;
+                int t = (int) ins.arg0;
+                jumpTargets.add(t);
+                boolean inside = (i >= pcH && i <= pcJump);
+                if (!inside) {
+                    if (t > pcH && t <= pcJump) return null;
+                    if (t == pcH) headerTargetedOutside = true;
+                } else if (i != pcH + 3 && i != pcJump) {
+                    if (t <= i) {
+                        if (!allowInnerLoops) return null;
+                        if (t < pcH + 4 || t >= pcStep) return null;
+                        hasInnerLoop = true;
+                    }
+                    if (t != pcExit && (t < pcH + 4 || t > pcStep)) return null;
+                    if (t >= pcH + 4 && t <= pcStep) {
+                        FrameState tst = states.get(t);
+                        if (tst == null || !tst.stack.isEmpty()) return null;
+                    }
+                }
+            }
+
+            // Do not waste a guarded copy on an already-narrowed slow fallback loop inside an outer loop
+            boolean hasVecOp = false;
+            boolean hasDirectIvVecUse = false;
+            Set<Integer> storedInBody = new HashSet<>();
+            for (int i = pcH + 4; i < pcStep; i++) {
+                Instruction ins = fn.code.get(i);
+                switch (ins.op) {
+                    case INVOKE, RET, RET_VOID, MARK, RESET, ALLOC_STRUCT, COPY_STRUCT,
+                         VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT,
+                         VEC_RESUME_I64, VEC_RESUME_F64, VEC_RESUME_STRUCT,
+                         VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT, VEC_EMPLACE_STRUCT, VEC_CLOSE,
+                         STR_CONCAT, STR_LEN, STR_EQ, MAP_NEW, MAP_SET, MAP_GET, MAP_LEN, MAP_DELETE,
+                         UNION_PACK, UNION_TAG, UNION_UNPACK,
+                         PRINT_I32, PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR, PRINT_VEC_I64 -> { return null; }
+                    case VEC_GET_I64, VEC_SET_I64, VEC_GET_F64, VEC_SET_F64, VEC_GET_ELEM_REF -> hasVecOp = true;
+                    case LOAD_LOCAL -> {
+                        if ((int) ins.arg0 == iv) hasDirectIvVecUse = true;
+                    }
+                    case STORE_LOCAL -> {
+                        int l = (int) ins.arg0;
+                        if (l == iv || l == limLoc || l == stepLoc) return null;
+                        storedInBody.add(l);
+                    }
+                    default -> {}
+                }
+            }
+            if (!hasVecOp || (hasInnerLoop && !hasDirectIvVecUse)) return null;
+
+            // Check if static constant-bounded in-place narrowing applies (zero guard, zero slow fallback)
+            long staticStartMax = -1L;
+            if (!headerTargetedOutside && limLoc < 0 && stepKind == 0) {
+                if (pcH >= 2 && !jumpTargets.contains(pcH - 1)
+                        && fn.code.get(pcH - 2).op == Op.PUSH_I64
+                        && fn.code.get(pcH - 1).op == Op.STORE_LOCAL && (int) fn.code.get(pcH - 1).arg0 == iv) {
+                    long c = fn.code.get(pcH - 2).arg0;
+                    if (c >= 0 && c <= maxAddBound) staticStartMax = c;
+                } else if (pcH >= 5 && !jumpTargets.contains(pcH - 4) && !jumpTargets.contains(pcH - 3)
+                        && !jumpTargets.contains(pcH - 2) && !jumpTargets.contains(pcH - 1)
+                        && fn.code.get(pcH - 5).op == Op.LOAD_LOCAL
+                        && fn.code.get(pcH - 4).op == Op.PUSH_I32
+                        && fn.code.get(pcH - 3).op == Op.I32_ADD
+                        && fn.code.get(pcH - 2).op == Op.I32_TO_I64
+                        && fn.code.get(pcH - 1).op == Op.STORE_LOCAL && (int) fn.code.get(pcH - 1).arg0 == iv) {
+                    int outerLoc = (int) fn.code.get(pcH - 5).arg0;
+                    long addC = fn.code.get(pcH - 4).arg0;
+                    Long ob = knownBoundedI32.get(outerLoc);
+                    if (ob != null && addC >= 0 && addC <= 16 && ob + addC <= maxAddBound) {
+                        staticStartMax = ob + addC;
+                    }
+                } else if (pcH >= 3 && !jumpTargets.contains(pcH - 2) && !jumpTargets.contains(pcH - 1)
+                        && fn.code.get(pcH - 3).op == Op.LOAD_LOCAL
+                        && fn.code.get(pcH - 2).op == Op.I32_TO_I64
+                        && fn.code.get(pcH - 1).op == Op.STORE_LOCAL && (int) fn.code.get(pcH - 1).arg0 == iv) {
+                    int outerLoc = (int) fn.code.get(pcH - 3).arg0;
+                    Long ob = knownBoundedI32.get(outerLoc);
+                    if (ob != null && ob <= maxAddBound) staticStartMax = ob;
+                }
+            }
+            if (staticOnly && staticStartMax < 0) return null;
+
+            Set<Integer> loadedOutside = new HashSet<>();
+            for (int i = 0; i < n; i++) {
+                if (i >= pcH && i <= pcJump) continue;
+                Instruction ins = fn.code.get(i);
+                if (ins.op == Op.LOAD_LOCAL) loadedOutside.add((int) ins.arg0);
+            }
+
+            Set<Integer> candidateInv = new HashSet<>();
+            Set<Integer> candidateDerived = new HashSet<>();
+            Set<Integer> candidateLoopCarried = new HashSet<>();
+            Map<Integer, Long> lcDeltaPerIter = new HashMap<>();
+
+            if (!hasInnerLoop) {
+                for (int l : storedInBody) {
+                    if (fn.localTypes.get(l).kind() != TypeKind.I64) continue;
+                    // Check if all stores to `l` in body are small constant resets or `l +/- smallConst`
+                    long delta = classifyLoopCarried(fn, pcH + 4, pcStep, l, jumpTargets);
+                    if (delta >= 0 && !staticOnly) {
+                        candidateLoopCarried.add(l);
+                        lcDeltaPerIter.put(l, delta);
+                    } else if (!loadedOutside.contains(l)) {
+                        candidateDerived.add(l);
+                    }
+                }
+            }
+            if (!staticOnly) {
+                for (int i = pcH + 4; i < pcStep; i++) {
+                    Instruction ins = fn.code.get(i);
+                    if (ins.op == Op.LOAD_LOCAL) {
+                        int l = (int) ins.arg0;
+                        if (l != iv && !storedInBody.contains(l) && fn.localTypes.get(l).kind() == TypeKind.I64) {
+                            candidateInv.add(l);
+                        }
+                    }
+                }
+            }
+
+            Set<Integer> usedInv = new HashSet<>();
+            Set<Integer> usedLoopCarried = new HashSet<>();
+            boolean[] hasVarMul = {false};
+            List<Instruction> fastBody = new ArrayList<>();
+            List<Integer> fastTargetMap = new ArrayList<>();
+
+            for (int round = 0; round < 3; round++) {
+                usedInv.clear();
+                usedLoopCarried.clear();
+                hasVarMul[0] = false;
+                fastBody.clear();
+                fastTargetMap.clear();
+                Set<Integer> badDerived = new HashSet<>();
+                Set<Integer> badInv = new HashSet<>();
+                Set<Integer> badLc = new HashSet<>();
+                boolean ok = buildFastBody(fn, states, pcH + 4, pcStep, iv, candidateInv, candidateDerived, candidateLoopCarried,
+                        usedInv, usedLoopCarried, badInv, badDerived, badLc, hasVarMul, fastBody, fastTargetMap);
+                if (ok && badDerived.isEmpty() && badInv.isEmpty() && badLc.isEmpty()) {
+                    int shift = hasVarMul[0] ? SHIFT_MUL : SHIFT_ADD;
+                    long maxDelta = 0L;
+                    for (int lc : usedLoopCarried) {
+                        maxDelta = Math.max(maxDelta, lcDeltaPerIter.getOrDefault(lc, 0L));
+                    }
+                    while (shift > 10 && ((1L << shift) - 1L) * (1L + maxDelta) > 0x7FFF_0000L) {
+                        shift--;
+                    }
+                    long maxBound = (1L << shift) - 1L;
+                    if (limLoc < 0 && limConst > maxBound) return null;
+                    boolean isStaticInPlace = staticStartMax >= 0 && staticStartMax <= maxBound
+                            && usedInv.isEmpty() && usedLoopCarried.isEmpty();
+                    if (staticOnly && !isStaticInPlace) return null;
+                    return new CountedLoop(pcH, pcStep, pcJump, iv, limLoc, limConst, isLe,
+                            stepKind, stepConst, stepLoc, usedInv, candidateDerived, usedLoopCarried,
+                            new ArrayList<>(fastBody), new ArrayList<>(fastTargetMap),
+                            shift, isStaticInPlace, loadedOutside.contains(iv));
+                }
+                if (badDerived.isEmpty() && badInv.isEmpty() && badLc.isEmpty()) return null;
+                candidateDerived.removeAll(badDerived);
+                candidateInv.removeAll(badInv);
+                candidateLoopCarried.removeAll(badLc);
+            }
+            return null;
+        }
+
+        /**
+         * Returns >= 0 (max delta per iteration) if every store to `loc` in `[startPc, endPc)` is either
+         * a small constant reset (`0..32767`) or `loc +/- smallConst (1..16)` (and at least one such step exists).
+         * Returns -1 otherwise.
+         */
+        private static long classifyLoopCarried(FunctionDef fn, int startPc, int endPc, int loc, Set<Integer> jumpTargets) {
+            long totalDelta = 0L;
+            int stepCount = 0;
+            int storeCount = 0;
+            for (int pc = startPc; pc < endPc; pc++) {
+                Instruction ins = fn.code.get(pc);
+                if (ins.op != Op.STORE_LOCAL || (int) ins.arg0 != loc) continue;
+                storeCount++;
+                // Pattern B: LOAD_LOCAL loc; PUSH_I64 c (1..16); ADD/SUB; STORE_LOCAL loc
+                if (pc >= startPc + 3
+                        && !jumpTargets.contains(pc - 2) && !jumpTargets.contains(pc - 1) && !jumpTargets.contains(pc)
+                        && fn.code.get(pc - 3).op == Op.LOAD_LOCAL && (int) fn.code.get(pc - 3).arg0 == loc
+                        && fn.code.get(pc - 2).op == Op.PUSH_I64
+                        && (fn.code.get(pc - 1).op == Op.ADD || fn.code.get(pc - 1).op == Op.SUB)) {
+                    long c = fn.code.get(pc - 2).arg0;
+                    if (c >= 1 && c <= 16) {
+                        totalDelta += c;
+                        stepCount++;
+                        continue;
+                    }
+                }
+                // Pattern A: PUSH_I64 c (0..32767); STORE_LOCAL loc
+                if (pc >= startPc + 1 && !jumpTargets.contains(pc) && fn.code.get(pc - 1).op == Op.PUSH_I64) {
+                    long c = fn.code.get(pc - 1).arg0;
+                    if (c >= 0 && c <= 32767) {
+                        continue;
+                    }
+                }
+                return -1L;
+            }
+            return (storeCount > 0 && stepCount > 0) ? totalDelta : -1L;
+        }
+
+        private static boolean buildFastBody(
+                FunctionDef fn, Map<Integer, FrameState> states, int startPc, int endPc, int iv,
+                Set<Integer> candidateInv, Set<Integer> candidateDerived, Set<Integer> candidateLoopCarried,
+                Set<Integer> usedInv, Set<Integer> usedLoopCarried,
+                Set<Integer> badInv, Set<Integer> badDerived, Set<Integer> badLc,
+                boolean[] hasVarMul, List<Instruction> fastBody, List<Integer> fastTargetMap
+        ) {
+            List<Integer> stKind = new ArrayList<>();
+            List<Integer> stConstIdx = new ArrayList<>();
+            List<Integer> stSrcLoc = new ArrayList<>();
+
+            for (int pc = startPc; pc < endPc; pc++) {
+                Instruction ins = fn.code.get(pc);
+                FrameState fs = states.get(pc);
+                if (fs == null) return false;
+                if (fs.stack.isEmpty() && !stKind.isEmpty()) return false;
+
+                switch (ins.op) {
+                    case LOAD_LOCAL -> {
+                        int l = (int) ins.arg0;
+                        if (l == iv || candidateInv.contains(l) || candidateDerived.contains(l) || candidateLoopCarried.contains(l)) {
+                            if (candidateInv.contains(l)) usedInv.add(l);
+                            if (candidateLoopCarried.contains(l)) usedLoopCarried.add(l);
+                            emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.LOAD_LOCAL, -(l + 1L), 0, null));
+                            int srcTag = candidateInv.contains(l) ? l : (candidateLoopCarried.contains(l) ? -(l + 2) : -1);
+                            stKind.add(1); stConstIdx.add(-1); stSrcLoc.add(srcTag);
+                        } else {
+                            emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                            boolean isI32 = fn.localTypes.get(l).kind() == TypeKind.I32;
+                            stKind.add(isI32 ? 1 : 0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                        }
+                    }
+                    case PUSH_I64 -> {
+                        int idx = fastBody.size();
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        if (ins.arg0 >= -32768L && ins.arg0 <= 32767L) { stKind.add(2); stConstIdx.add(idx); }
+                        else { stKind.add(0); stConstIdx.add(-1); }
+                        stSrcLoc.add(-1);
+                    }
+                    case PUSH_I32, PUSH_F64, PUSH_BOOL, PUSH_STR_LIT -> {
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(ins.op == Op.PUSH_I32 ? 1 : 0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case POP -> {
+                        if (stKind.isEmpty()) return false;
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                    }
+                    case DUP -> {
+                        if (stKind.isEmpty()) return false;
+                        int k = stKind.get(stKind.size() - 1);
+                        if (k == 2) k = 0;
+                        stKind.add(k); stConstIdx.add(-1); stSrcLoc.add(-1);
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                    }
+                    case I32_ADD, I32_SUB, I32_MUL, I32_DIV, I32_MOD, I32_BAND, I32_BOR, I32_BXOR, I32_SHL, I32_SHR, I32_USHR -> {
+                        if (stKind.size() < 2) return false;
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(1); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case I32_EQ, I32_NEQ, I32_LT, I32_LE, I32_GT, I32_GE -> {
+                        if (stKind.size() < 2) return false;
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case ADD, SUB, MUL -> {
+                        if (stKind.size() < 2) return false;
+                        int rk = stKind.remove(stKind.size() - 1), rci = stConstIdx.remove(stConstIdx.size() - 1), rloc = stSrcLoc.remove(stSrcLoc.size() - 1);
+                        int lk = stKind.remove(stKind.size() - 1), lci = stConstIdx.remove(stConstIdx.size() - 1), lloc = stSrcLoc.remove(stSrcLoc.size() - 1);
+                        boolean canI32 = (lk == 1 && rk == 1) || (lk == 1 && rk == 2) || (lk == 2 && rk == 1);
+                        if (canI32) {
+                            if (ins.op == Op.MUL) {
+                                if (lk == 1 && rk == 1) hasVarMul[0] = true;
+                                else {
+                                    long cval = (lk == 2) ? fastBody.get(lci).arg0 : fastBody.get(rci).arg0;
+                                    if (cval < 0 || cval > 8) hasVarMul[0] = true;
+                                }
+                            }
+                            if (lk == 2) fastBody.set(lci, new Instruction(Op.PUSH_I32, (int) fastBody.get(lci).arg0, 0, null));
+                            if (rk == 2) fastBody.set(rci, new Instruction(Op.PUSH_I32, (int) fastBody.get(rci).arg0, 0, null));
+                            Op i32Op = ins.op == Op.ADD ? Op.I32_ADD : (ins.op == Op.SUB ? Op.I32_SUB : Op.I32_MUL);
+                            emitFast(fastBody, fastTargetMap, pc, new Instruction(i32Op, 0, 0, null));
+                            stKind.add(1); stConstIdx.add(-1); stSrcLoc.add(-1);
+                        } else if (lk == 1 || rk == 1) {
+                            if (lk == 1) markBadSrc(lloc, badInv, badLc);
+                            if (rk == 1) markBadSrc(rloc, badInv, badLc);
+                            if (rk == 1 && lk != 1) {
+                                emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.I32_TO_I64, 0, 0, null));
+                                emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                                stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                            } else return false;
+                        } else {
+                            emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                            stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                        }
+                    }
+                    case EQ, NEQ, LT, LE, GT, GE -> {
+                        if (stKind.size() < 2) return false;
+                        int rk = stKind.remove(stKind.size() - 1), rci = stConstIdx.remove(stConstIdx.size() - 1), rloc = stSrcLoc.remove(stSrcLoc.size() - 1);
+                        int lk = stKind.remove(stKind.size() - 1), lci = stConstIdx.remove(stConstIdx.size() - 1), lloc = stSrcLoc.remove(stSrcLoc.size() - 1);
+                        boolean canI32 = (lk == 1 && rk == 1) || (lk == 1 && rk == 2) || (lk == 2 && rk == 1);
+                        if (canI32) {
+                            if (lk == 2) fastBody.set(lci, new Instruction(Op.PUSH_I32, (int) fastBody.get(lci).arg0, 0, null));
+                            if (rk == 2) fastBody.set(rci, new Instruction(Op.PUSH_I32, (int) fastBody.get(rci).arg0, 0, null));
+                            Op cmp32 = switch (ins.op) {
+                                case EQ -> Op.I32_EQ; case NEQ -> Op.I32_NEQ;
+                                case LT -> Op.I32_LT; case LE -> Op.I32_LE;
+                                case GT -> Op.I32_GT; default -> Op.I32_GE;
+                            };
+                            emitFast(fastBody, fastTargetMap, pc, new Instruction(cmp32, 0, 0, null));
+                        } else if (lk == 1 || rk == 1) {
+                            if (lk == 1) markBadSrc(lloc, badInv, badLc);
+                            if (rk == 1) markBadSrc(rloc, badInv, badLc);
+                            if (rk == 1 && lk != 1) {
+                                emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.I32_TO_I64, 0, 0, null));
+                                emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                            } else return false;
+                        } else emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case STORE_LOCAL -> {
+                        if (stKind.isEmpty()) return false;
+                        int l = (int) ins.arg0;
+                        int vk = stKind.remove(stKind.size() - 1), vci = stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        if (candidateDerived.contains(l) || candidateLoopCarried.contains(l)) {
+                            if (vk == 2) {
+                                fastBody.set(vci, new Instruction(Op.PUSH_I32, (int) fastBody.get(vci).arg0, 0, null));
+                            } else if (vk != 1) {
+                                if (candidateDerived.contains(l)) badDerived.add(l);
+                                if (candidateLoopCarried.contains(l)) badLc.add(l);
+                            }
+                            if (candidateLoopCarried.contains(l)) usedLoopCarried.add(l);
+                            emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.STORE_LOCAL, -(l + 1L), 0, null));
+                        } else {
+                            if (vk == 1 && fn.localTypes.get(l).kind() != TypeKind.I32) {
+                                emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.I32_TO_I64, 0, 0, null));
+                            }
+                            emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        }
+                    }
+                    case VEC_GET_I64, VEC_GET_F64, VEC_GET_ELEM_REF -> {
+                        if (stKind.size() < 2) return false;
+                        int ik = stKind.remove(stKind.size() - 1), ici = stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        if (ik == 2 && fastBody.get(ici).arg0 >= 0) fastBody.set(ici, new Instruction(Op.PUSH_I32, (int) fastBody.get(ici).arg0, 0, null));
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case VEC_SET_I64, VEC_SET_F64 -> {
+                        if (stKind.size() < 3) return false;
+                        int vk = stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        int ik = stKind.remove(stKind.size() - 1), ici = stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        if (ik == 2 && fastBody.get(ici).arg0 >= 0) fastBody.set(ici, new Instruction(Op.PUSH_I32, (int) fastBody.get(ici).arg0, 0, null));
+                        if (vk == 1) emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.I32_TO_I64, 0, 0, null));
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                    }
+                    case I64_TO_F64 -> {
+                        if (stKind.isEmpty()) return false;
+                        int vk = stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        emitFast(fastBody, fastTargetMap, pc, new Instruction(vk == 1 ? Op.I32_TO_F64 : Op.I64_TO_F64, 0, 0, null));
+                        stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case SET_FIELD -> {
+                        if (stKind.size() < 2) return false;
+                        int vk = stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        if (vk == 1) emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.I32_TO_I64, 0, 0, null));
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                    }
+                    case GET_FIELD, GET_SUBSTRUCT_REF, VEC_LEN, NOT, FNEG, FSQRT, FSIN, FCOS, FABS, F64_TO_I64, I32_TO_I64, I64_TO_I32, I32_TO_F64, F64_TO_I32, I32_NEG -> {
+                        if (stKind.isEmpty()) return false;
+                        int vk = stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        if (ins.op == Op.I64_TO_I32 && vk == 1) {
+                            stKind.add(1); stConstIdx.add(-1); stSrcLoc.add(-1);
+                        } else {
+                            if (vk == 1 && ins.op != Op.I32_TO_I64 && ins.op != Op.I32_TO_F64 && ins.op != Op.I32_NEG) return false;
+                            emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                            boolean outI32 = (ins.op == Op.I64_TO_I32 || ins.op == Op.F64_TO_I32 || ins.op == Op.I32_NEG);
+                            stKind.add(outI32 ? 1 : 0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                        }
+                    }
+                    case FADD, FSUB, FMUL, FDIV, FEQ, FNEQ, FLT, FLE, FGT, FGE, AND, OR -> {
+                        if (stKind.size() < 2) return false;
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case DIV, MOD, BAND, BOR, BXOR, SHL, SHR, USHR -> {
+                        if (stKind.size() < 2) return false;
+                        int rk = stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); int rloc = stSrcLoc.remove(stSrcLoc.size() - 1);
+                        int lk = stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); int lloc = stSrcLoc.remove(stSrcLoc.size() - 1);
+                        if (lk == 1) markBadSrc(lloc, badInv, badLc);
+                        if (rk == 1) markBadSrc(rloc, badInv, badLc);
+                        if (lk == 1) return false;
+                        if (rk == 1) emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.I32_TO_I64, 0, 0, null));
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case NEG -> {
+                        if (stKind.isEmpty()) return false;
+                        int vk = stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        if (vk == 1) emitFast(fastBody, fastTargetMap, pc, new Instruction(Op.I32_TO_I64, 0, 0, null));
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                        stKind.add(0); stConstIdx.add(-1); stSrcLoc.add(-1);
+                    }
+                    case JMP -> emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                    case JMP_IF_FALSE -> {
+                        if (stKind.isEmpty()) return false;
+                        stKind.remove(stKind.size() - 1); stConstIdx.remove(stConstIdx.size() - 1); stSrcLoc.remove(stSrcLoc.size() - 1);
+                        emitFast(fastBody, fastTargetMap, pc, copyIns(ins));
+                    }
+                    default -> { return false; }
+                }
+            }
+            return stKind.isEmpty();
+        }
+
+        private static void markBadSrc(int srcTag, Set<Integer> badInv, Set<Integer> badLc) {
+            if (srcTag >= 0) badInv.add(srcTag);
+            else if (srcTag <= -2) badLc.add(-srcTag - 2);
+        }
+
+        private static void emitFast(List<Instruction> fastBody, List<Integer> fastTargetMap, int origPc, Instruction ins) {
+            fastTargetMap.add(origPc);
+            fastBody.add(ins);
+        }
     }
 }

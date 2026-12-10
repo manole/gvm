@@ -313,6 +313,21 @@ public final class GvmRuntime {
         return new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
     }
 
+    private static IndexOutOfBoundsException oobInt(int idx, int len) {
+        return new IndexOutOfBoundsException("Index " + idx + " out of bounds for length " + len);
+    }
+
+    /**
+     * Exact 64-bit remainder with a fast bitmask path for positive power-of-2 divisors.
+     * Replaces ~40-cycle hardware ldiv with a 2-cycle bitwise AND on hash tables / ring buffers.
+     */
+    public static long remI64(long a, long b) {
+        if (a >= 0L && b > 0L && (b & (b - 1L)) == 0L) {
+            return a & (b - 1L);
+        }
+        return a % b;
+    }
+
     // -----------------------------------------------------------------------
     // Regions: MARK / RESET
     // -----------------------------------------------------------------------
@@ -510,6 +525,29 @@ public final class GvmRuntime {
         return ((long) sid << 56) | dstOff;
     }
 
+    public static void vecPushStructNoFlush(long srcRef, int sid, int byteSize, GvmRuntime rt) {
+        int srcSid = (int) (srcRef >>> 56);
+        int srcOff = (int) srcRef;
+        int dstOff = (int) bump(sid, byteSize, rt);
+        ByteBuffer srcSeg = rt.stacks[srcSid];
+        ByteBuffer dstSeg = rt.stacks[sid];
+        if (byteSize <= 64) {
+            for (int p = 0; p < byteSize; p += 8) {
+                dstSeg.putLong(dstOff + p, srcSeg.getLong(srcOff + p));
+            }
+        } else {
+            dstSeg.put(dstOff, srcSeg, srcOff, byteSize);
+        }
+        rt.openVecLen[sid]++;
+    }
+
+    public static void vecFlushLen(int sid, GvmRuntime rt) {
+        long hdr = rt.openVecHdr[sid];
+        if (hdr >= 0L) {
+            rt.stacks[sid].putLong((int) hdr, rt.openVecLen[sid]);
+        }
+    }
+
     public static void vecClose(int sid, GvmRuntime rt) {
         long hdr = rt.openVecHdr[sid];
         if (hdr >= 0L) {
@@ -615,47 +653,154 @@ public final class GvmRuntime {
         return ref + 8L + idx * elemSize;
     }
 
-    public static long vecGetElemRefLen(long ref, long idx, int elemSize, long len) {
+    public static long vecGetElemRefLen(long ref, long idx, int elemSize, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         return ref + 8L + idx * elemSize;
     }
 
-    public static long vecGetI64Len(long ref, long idx, ByteBuffer seg, long len) {
+    public static long vecGetElemRefLenInt(long ref, int idx, int elemSize, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return ref + 8L + ((long) idx * elemSize);
+    }
+
+    public static long vecGetElemRefSegInt(long ref, int idx, int elemSize, ByteBuffer seg) {
+        int len = (int) seg.getLong((int) ref);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return ref + 8L + ((long) idx * elemSize);
+    }
+
+    public static long vecGetI64LenInt(long ref, int idx, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getLong((int) ref + 8 + (idx << 3));
+    }
+
+    public static void vecSetI64LenInt(long ref, int idx, long val, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putLong((int) ref + 8 + (idx << 3), val);
+    }
+
+    public static double vecGetF64LenInt(long ref, int idx, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getDouble((int) ref + 8 + (idx << 3));
+    }
+
+    public static void vecSetF64LenInt(long ref, int idx, double val, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putDouble((int) ref + 8 + (idx << 3), val);
+    }
+
+    public static long vecGetI64SegInt(long ref, int idx, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getLong(off + 8 + (idx << 3));
+    }
+
+    public static void vecSetI64SegInt(long ref, int idx, long val, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putLong(off + 8 + (idx << 3), val);
+    }
+
+    public static double vecGetF64SegInt(long ref, int idx, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getDouble(off + 8 + (idx << 3));
+    }
+
+    public static void vecSetF64SegInt(long ref, int idx, double val, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putDouble(off + 8 + (idx << 3), val);
+    }
+
+    public static long vecGetStructFieldLenInt(long ref, int idx, int elemSize, int fieldOff, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getLong((int) ref + 8 + idx * elemSize + fieldOff);
+    }
+
+    public static double vecGetStructFieldF64LenInt(long ref, int idx, int elemSize, int fieldOff, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getDouble((int) ref + 8 + idx * elemSize + fieldOff);
+    }
+
+    public static void vecSetStructFieldLenInt(long ref, int idx, long val, int elemSize, int fieldOff, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putLong((int) ref + 8 + idx * elemSize + fieldOff, val);
+    }
+
+    public static void vecSetStructFieldF64LenInt(long ref, int idx, double val, int elemSize, int fieldOff, ByteBuffer seg, int len) {
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putDouble((int) ref + 8 + idx * elemSize + fieldOff, val);
+    }
+
+    public static long vecGetStructFieldSegInt(long ref, int idx, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getLong(off + 8 + idx * elemSize + fieldOff);
+    }
+
+    public static double vecGetStructFieldF64SegInt(long ref, int idx, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        return seg.getDouble(off + 8 + idx * elemSize + fieldOff);
+    }
+
+    public static void vecSetStructFieldSegInt(long ref, int idx, long val, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putLong(off + 8 + idx * elemSize + fieldOff, val);
+    }
+
+    public static void vecSetStructFieldF64SegInt(long ref, int idx, double val, int elemSize, int fieldOff, ByteBuffer seg) {
+        int off = (int) ref;
+        int len = (int) seg.getLong(off);
+        if (Integer.compareUnsigned(idx, len) >= 0) throw oobInt(idx, len);
+        seg.putDouble(off + 8 + idx * elemSize + fieldOff, val);
+    }
+
+    public static long vecGetI64Len(long ref, long idx, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         return seg.getLong((int) ref + 8 + ((int) idx << 3));
     }
 
-    public static void vecSetI64Len(long ref, long idx, long val, ByteBuffer seg, long len) {
+    public static void vecSetI64Len(long ref, long idx, long val, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         seg.putLong((int) ref + 8 + ((int) idx << 3), val);
     }
 
-    public static double vecGetF64Len(long ref, long idx, ByteBuffer seg, long len) {
+    public static double vecGetF64Len(long ref, long idx, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         return seg.getDouble((int) ref + 8 + ((int) idx << 3));
     }
 
-    public static void vecSetF64Len(long ref, long idx, double val, ByteBuffer seg, long len) {
+    public static void vecSetF64Len(long ref, long idx, double val, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         seg.putDouble((int) ref + 8 + ((int) idx << 3), val);
     }
 
-    public static long vecGetStructFieldLen(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+    public static long vecGetStructFieldLen(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         return seg.getLong((int) ref + 8 + (int) idx * elemSize + fieldOff);
     }
 
-    public static double vecGetStructFieldF64Len(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+    public static double vecGetStructFieldF64Len(long ref, long idx, int elemSize, int fieldOff, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         return seg.getDouble((int) ref + 8 + (int) idx * elemSize + fieldOff);
     }
 
-    public static void vecSetStructFieldLen(long ref, long idx, long val, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+    public static void vecSetStructFieldLen(long ref, long idx, long val, int elemSize, int fieldOff, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         seg.putLong((int) ref + 8 + (int) idx * elemSize + fieldOff, val);
     }
 
-    public static void vecSetStructFieldF64Len(long ref, long idx, double val, int elemSize, int fieldOff, ByteBuffer seg, long len) {
+    public static void vecSetStructFieldF64Len(long ref, long idx, double val, int elemSize, int fieldOff, ByteBuffer seg, int len) {
         if (Long.compareUnsigned(idx, len) >= 0) throw oob(idx, len);
         seg.putDouble((int) ref + 8 + (int) idx * elemSize + fieldOff, val);
     }
@@ -893,6 +1038,10 @@ public final class GvmRuntime {
     public static String formatManaged(GvmArena arena, String className) {
         String mode = arena.isAutoManaged() ? "auto" : (arena.isPooled() ? "pooled" : "confined");
         return className + "[offHeap=" + arena.usedBytes() + "B, mode=" + mode + "]";
+    }
+
+    public static void printI32(int val, GvmRuntime rt) {
+        System.out.println(val);
     }
 
     public static void printI64(long val, GvmRuntime rt) {

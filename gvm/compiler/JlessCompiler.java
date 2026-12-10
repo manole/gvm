@@ -80,6 +80,7 @@ public final class JlessCompiler {
 
     private static String javaBridgeType(ValueType vt) {
         if (vt.kind() == TypeKind.VOID) return "void";
+        if (vt.kind() == TypeKind.I32) return "int";
         if (vt.kind() == TypeKind.I64) return "long";
         if (vt.kind() == TypeKind.F64) return "double";
         if (vt.kind() == TypeKind.BOOL) return "boolean";

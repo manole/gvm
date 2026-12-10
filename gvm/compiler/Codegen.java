@@ -81,7 +81,8 @@ public final class Codegen {
             if (structMap.containsKey(elem.name())) return ValueType.refVecStruct(region, structMap.get(elem.name()));
             throw new CompileException("Unsupported ArrayList element type ArrayList<" + elem.name() + ">");
         }
-        if (Set.of("long", "int", "Long", "Integer").contains(t.name())) return ValueType.i64();
+        if (t.name().equals("int")) return inlineField ? ValueType.i64() : ValueType.i32();
+        if (Set.of("long", "Long", "Integer").contains(t.name())) return ValueType.i64();
         if (t.name().equals("double") || t.name().equals("Double")) return ValueType.f64();
         if (t.name().equals("boolean") || t.name().equals("Boolean")) return ValueType.boolType();
         if (t.name().equals("String")) return ValueType.refStr(region);
@@ -657,6 +658,7 @@ public final class Codegen {
                 ValueType vt = resolveType(stmt.typ(), -1, false);
                 int lidx = allocLocal(vt);
                 switch (vt.kind()) {
+                    case I32 -> emit(Op.PUSH_I32, 0);
                     case I64 -> emit(Op.PUSH_I64, 0);
                     case F64 -> emit(Op.PUSH_F64, Double.doubleToRawLongBits(0.0));
                     case BOOL -> emit(Op.PUSH_BOOL, 0);
@@ -675,9 +677,11 @@ public final class Codegen {
             }
 
             int targetR = (returnedVars.contains(name) && sig.outRegion() >= 0 && depth == 0) ? sig.outRegion() : -1;
-            ValueType vt = compileExpr(stmt.init(), targetR, null);
-            if (stmt.typ() != null) {
-                ValueType expected = resolveType(stmt.typ(), -1, false);
+            ValueType expected = stmt.typ() != null ? resolveType(stmt.typ(), -1, false) : null;
+            ValueType vt = expected != null
+                    ? compileExprExpected(stmt.init(), expected, targetR, null)
+                    : compileExpr(stmt.init(), targetR, null);
+            if (expected != null) {
                 vt = packToUnionIfNeeded(vt, expected, stmt.line(), targetR, null);
             }
             int lidx = allocLocal(vt);
@@ -696,8 +700,10 @@ public final class Codegen {
                 VarInfo var = lookup(id.name(), stmt.line());
                 if (stmt.op().equals("+=") || stmt.op().equals("-=")) {
                     emit(Op.LOAD_LOCAL, var.localIdx);
-                    ValueType vt = compileExpr(stmt.value(), -1, null);
-                    if (var.vtype.kind() == TypeKind.I64 && vt.kind() == TypeKind.I64) {
+                    ValueType vt = compileExprExpected(stmt.value(), var.vtype, -1, null);
+                    if (var.vtype.kind() == TypeKind.I32 && vt.kind() == TypeKind.I32) {
+                        emit(stmt.op().equals("+=") ? Op.I32_ADD : Op.I32_SUB);
+                    } else if (var.vtype.kind() == TypeKind.I64 && vt.kind() == TypeKind.I64) {
                         emit(stmt.op().equals("+=") ? Op.ADD : Op.SUB);
                     } else if (var.vtype.kind() == TypeKind.F64 && vt.kind() == TypeKind.F64) {
                         emit(stmt.op().equals("+=") ? Op.FADD : Op.FSUB);
@@ -707,7 +713,7 @@ public final class Codegen {
                     emit(Op.STORE_LOCAL, var.localIdx);
                     return;
                 }
-                ValueType vt = compileExpr(stmt.value(), var.region, null);
+                ValueType vt = compileExprExpected(stmt.value(), var.vtype, var.region, null);
                 vt = packToUnionIfNeeded(vt, var.vtype, stmt.line(), var.region, null);
                 if (vt.isRef() && vt.region() >= 0) {
                     if (var.scopeDepth < scopes.size() - 1 && regionMarkDepth[vt.region()] > 0) {
@@ -746,12 +752,12 @@ public final class Codegen {
                 if (stmt.op().equals("+=") || stmt.op().equals("-=")) {
                     emit(Op.DUP);
                     emit(Op.GET_FIELD, fidx, fdef.offset);
-                    compileExpr(stmt.value(), -1, null);
+                    compileExprExpected(stmt.value(), fdef.vtype, -1, null);
                     if (fdef.vtype.kind() == TypeKind.F64) emit(stmt.op().equals("+=") ? Op.FADD : Op.FSUB);
                     else emit(stmt.op().equals("+=") ? Op.ADD : Op.SUB);
                     emit(Op.SET_FIELD, fidx, fdef.offset);
                 } else {
-                    compileExpr(stmt.value(), -1, null);
+                    compileExprExpected(stmt.value(), fdef.vtype, -1, null);
                     emit(Op.SET_FIELD, fidx, fdef.offset);
                 }
                 return;
@@ -765,8 +771,13 @@ public final class Codegen {
             }
             VarInfo v = lookup(id.name(), stmt.line());
             emit(Op.LOAD_LOCAL, v.localIdx);
-            emit(Op.PUSH_I64, 1);
-            emit(stmt.op().equals("++") ? Op.ADD : Op.SUB);
+            if (v.vtype.kind() == TypeKind.I32) {
+                emit(Op.PUSH_I32, 1);
+                emit(stmt.op().equals("++") ? Op.I32_ADD : Op.I32_SUB);
+            } else {
+                emit(Op.PUSH_I64, 1);
+                emit(stmt.op().equals("++") ? Op.ADD : Op.SUB);
+            }
             emit(Op.STORE_LOCAL, v.localIdx);
         }
 
@@ -792,8 +803,8 @@ public final class Codegen {
                     preserve = v;
                 }
             }
-            ValueType vt = compileExpr(stmt.value(), targetR, null);
             ValueType expectedRt = sig.returnTypes().get(0);
+            ValueType vt = compileExprExpected(stmt.value(), expectedRt, targetR, null);
             vt = packToUnionIfNeeded(vt, expectedRt, stmt.line(), targetR, null);
             // If returning a value-class reference from another region (e.g. a field or arena element),
             // copy its inline bytes directly into caller-owned r_out so it never dangles after RESET.
@@ -821,22 +832,140 @@ public final class Codegen {
             emit(Op.RET);
         }
 
+        private boolean hasPendingCleanupAbove(int scopeDepth, int finallyDepth) {
+            if (finallyStack.size() > finallyDepth) return true;
+            for (int d = scopes.size() - 1; d > scopeDepth; d--) {
+                for (VarInfo v : scopes.get(d).values()) {
+                    if (v.isOpenVec) return true;
+                }
+                if (!scopeMarks.get(d).isEmpty()) return true;
+            }
+            return false;
+        }
+
+        private Op invertIntCmpOp(Op op) {
+            return switch (op) {
+                case EQ -> Op.NEQ;
+                case NEQ -> Op.EQ;
+                case LT -> Op.GE;
+                case LE -> Op.GT;
+                case GT -> Op.LE;
+                case GE -> Op.LT;
+                case I32_EQ -> Op.I32_NEQ;
+                case I32_NEQ -> Op.I32_EQ;
+                case I32_LT -> Op.I32_GE;
+                case I32_LE -> Op.I32_GT;
+                case I32_GT -> Op.I32_LE;
+                case I32_GE -> Op.I32_LT;
+                default -> null;
+            };
+        }
+
+        private void emitCondJumpFalse(Expr cond, List<Integer> falseJumps, int line) {
+            if (cond instanceof UnaryExpr ue && ue.op().equals("!")) {
+                emitCondJumpTrue(ue.operand(), falseJumps, ue.line());
+                return;
+            }
+            if (cond instanceof BinaryExpr be && be.op().equals("&&")) {
+                emitCondJumpFalse(be.left(), falseJumps, be.line());
+                emitCondJumpFalse(be.right(), falseJumps, be.line());
+                return;
+            }
+            if (cond instanceof BinaryExpr be && be.op().equals("||")) {
+                List<Integer> fallJumps = new ArrayList<>();
+                emitCondJumpTrue(be.left(), fallJumps, be.line());
+                emitCondJumpFalse(be.right(), falseJumps, be.line());
+                int fallPc = code.size();
+                for (int fj : fallJumps) code.get(fj).arg0 = fallPc;
+                return;
+            }
+            ValueType ct = compileExpr(cond, -1, null);
+            if (ct.kind() != TypeKind.BOOL) throw new CompileException("Line " + line + ": condition must be boolean");
+            falseJumps.add(emit(Op.JMP_IF_FALSE, 0));
+        }
+
+        private void emitCondJumpTrue(Expr cond, List<Integer> trueJumps, int line) {
+            if (cond instanceof UnaryExpr ue && ue.op().equals("!")) {
+                emitCondJumpFalse(ue.operand(), trueJumps, ue.line());
+                return;
+            }
+            if (cond instanceof BinaryExpr be && be.op().equals("||")) {
+                emitCondJumpTrue(be.left(), trueJumps, be.line());
+                emitCondJumpTrue(be.right(), trueJumps, be.line());
+                return;
+            }
+            if (cond instanceof BinaryExpr be && be.op().equals("&&")) {
+                List<Integer> skipJumps = new ArrayList<>();
+                emitCondJumpFalse(be.left(), skipJumps, be.line());
+                emitCondJumpTrue(be.right(), trueJumps, be.line());
+                int skipPc = code.size();
+                for (int sj : skipJumps) code.get(sj).arg0 = skipPc;
+                return;
+            }
+            int startPc = code.size();
+            ValueType ct = compileExpr(cond, -1, null);
+            if (ct.kind() != TypeKind.BOOL) throw new CompileException("Line " + line + ": condition must be boolean");
+            if (code.size() > startPc) {
+                int lastPc = code.size() - 1;
+                Instruction last = code.get(lastPc);
+                Op inv = invertIntCmpOp(last.op);
+                if (inv != null) {
+                    boolean targeted = false;
+                    for (int k = startPc; k < lastPc; k++) {
+                        Instruction ki = code.get(k);
+                        if ((ki.op == Op.JMP || ki.op == Op.JMP_IF_FALSE) && ki.arg0 == lastPc) {
+                            targeted = true;
+                            break;
+                        }
+                    }
+                    if (!targeted) {
+                        code.set(lastPc, new Instruction(inv, last.arg0, last.arg1, null));
+                        trueJumps.add(emit(Op.JMP_IF_FALSE, 0));
+                        return;
+                    }
+                }
+            }
+            emit(Op.NOT);
+            trueJumps.add(emit(Op.JMP_IF_FALSE, 0));
+        }
+
         private void compileIf(IfStmt stmt) {
-            ValueType ct = compileExpr(stmt.cond(), -1, null);
-            if (ct.kind() != TypeKind.BOOL) throw new CompileException("Line " + stmt.line() + ": if condition must be boolean");
-            int jmpFalse = emit(Op.JMP_IF_FALSE, 0);
+            // Fast path: `if (cond) break;` or `if (cond) continue;` with no pending resets/finally blocks
+            if (stmt.elseBody().isEmpty() && stmt.thenBody().size() == 1) {
+                Stmt single = stmt.thenBody().get(0);
+                if (single instanceof BreakStmt && !breakStack.isEmpty()) {
+                    BreakCtx ctx = breakStack.get(breakStack.size() - 1);
+                    if (!hasPendingCleanupAbove(ctx.scopeDepth, ctx.finallyDepth)) {
+                        emitCondJumpTrue(stmt.cond(), ctx.breakJumps, stmt.line());
+                        return;
+                    }
+                } else if (single instanceof ContinueStmt) {
+                    BreakCtx loopCtx = null;
+                    for (int i = breakStack.size() - 1; i >= 0; i--) {
+                        if (breakStack.get(i).isLoop) { loopCtx = breakStack.get(i); break; }
+                    }
+                    if (loopCtx != null && !hasPendingCleanupAbove(loopCtx.scopeDepth, loopCtx.finallyDepth)) {
+                        emitCondJumpTrue(stmt.cond(), loopCtx.continueJumps, stmt.line());
+                        return;
+                    }
+                }
+            }
+            List<Integer> falseJumps = new ArrayList<>();
+            emitCondJumpFalse(stmt.cond(), falseJumps, stmt.line());
             pushScope();
             for (Stmt s : stmt.thenBody()) compileStmt(s);
             popScope();
             if (!stmt.elseBody().isEmpty()) {
                 int jmpEnd = isFallthroughReachable() ? emit(Op.JMP, 0) : -1;
-                code.get(jmpFalse).arg0 = code.size();
+                int elsePc = code.size();
+                for (int fj : falseJumps) code.get(fj).arg0 = elsePc;
                 pushScope();
                 for (Stmt s : stmt.elseBody()) compileStmt(s);
                 popScope();
                 if (jmpEnd >= 0) code.get(jmpEnd).arg0 = code.size();
             } else {
-                code.get(jmpFalse).arg0 = code.size();
+                int endPc = code.size();
+                for (int fj : falseJumps) code.get(fj).arg0 = endPc;
             }
         }
 
@@ -844,9 +973,8 @@ public final class Codegen {
             pushScope();
             int loopDepth = scopes.size() - 1;
             int loopStart = code.size();
-            ValueType ct = compileExpr(stmt.cond(), -1, null);
-            if (ct.kind() != TypeKind.BOOL) throw new CompileException("Line " + stmt.line() + ": while condition must be boolean");
-            int jmpExit = emit(Op.JMP_IF_FALSE, 0);
+            List<Integer> exitJumps = new ArrayList<>();
+            emitCondJumpFalse(stmt.cond(), exitJumps, stmt.line());
 
             BreakCtx ctx = new BreakCtx(loopDepth, finallyStack.size(), true);
             breakStack.add(ctx);
@@ -860,7 +988,7 @@ public final class Codegen {
             emit(Op.JMP, loopStart);
 
             int exitPc = code.size();
-            code.get(jmpExit).arg0 = exitPc;
+            for (int ej : exitJumps) code.get(ej).arg0 = exitPc;
             for (int bj : ctx.breakJumps) code.get(bj).arg0 = exitPc;
             popScope();
         }
@@ -870,11 +998,9 @@ public final class Codegen {
             int loopDepth = scopes.size() - 1;
             if (stmt.init() != null) compileStmt(stmt.init());
             int loopStart = code.size();
-            int jmpExit = -1;
+            List<Integer> exitJumps = new ArrayList<>();
             if (stmt.cond() != null) {
-                ValueType ct = compileExpr(stmt.cond(), -1, null);
-                if (ct.kind() != TypeKind.BOOL) throw new CompileException("Line " + stmt.line() + ": for condition must be boolean");
-                jmpExit = emit(Op.JMP_IF_FALSE, 0);
+                emitCondJumpFalse(stmt.cond(), exitJumps, stmt.line());
             }
             BreakCtx ctx = new BreakCtx(loopDepth, finallyStack.size(), true);
             breakStack.add(ctx);
@@ -889,7 +1015,7 @@ public final class Codegen {
             emit(Op.JMP, loopStart);
 
             int exitPc = code.size();
-            if (jmpExit >= 0) code.get(jmpExit).arg0 = exitPc;
+            for (int ej : exitJumps) code.get(ej).arg0 = exitPc;
             for (int bj : ctx.breakJumps) code.get(bj).arg0 = exitPc;
             popScope();
         }
@@ -901,15 +1027,16 @@ public final class Codegen {
             if (!iterT.isRefVec()) throw new CompileException("Line " + stmt.line() + ": for-each requires ArrayList");
             int vecLoc = allocLocal(iterT);
             emit(Op.STORE_LOCAL, vecLoc);
-            int idxLoc = allocLocal(ValueType.i64());
-            emit(Op.PUSH_I64, 0);
+            int idxLoc = allocLocal(ValueType.i32());
+            emit(Op.PUSH_I32, 0);
             emit(Op.STORE_LOCAL, idxLoc);
 
             int loopStart = code.size();
             emit(Op.LOAD_LOCAL, idxLoc);
             emit(Op.LOAD_LOCAL, vecLoc);
             emit(Op.VEC_LEN);
-            emit(Op.LT);
+            emit(Op.I64_TO_I32);
+            emit(Op.I32_LT);
             int jmpExit = emit(Op.JMP_IF_FALSE, 0);
 
             BreakCtx ctx = new BreakCtx(loopDepth, finallyStack.size(), true);
@@ -940,8 +1067,8 @@ public final class Codegen {
             int contPc = code.size();
             for (int cj : ctx.continueJumps) code.get(cj).arg0 = contPc;
             emit(Op.LOAD_LOCAL, idxLoc);
-            emit(Op.PUSH_I64, 1);
-            emit(Op.ADD);
+            emit(Op.PUSH_I32, 1);
+            emit(Op.I32_ADD);
             emit(Op.STORE_LOCAL, idxLoc);
             emit(Op.JMP, loopStart);
 
@@ -966,9 +1093,10 @@ public final class Codegen {
                 List<Integer> bodyJumps = new ArrayList<>();
                 for (Expr ce : c.exprs()) {
                     emit(Op.LOAD_LOCAL, tmp);
-                    ValueType ct = compileExpr(ce, -1, null);
+                    ValueType ct = compileExprExpected(ce, valT, -1, null);
                     if (valT.isRefStr() && ct.isRefStr()) emit(Op.STR_EQ);
                     else if (valT.kind() == TypeKind.F64) emit(Op.FEQ);
+                    else if (valT.kind() == TypeKind.I32) emit(Op.I32_EQ);
                     else emit(Op.EQ);
                     int skip = emit(Op.JMP_IF_FALSE, 0);
                     bodyJumps.add(emit(Op.JMP, 0));
@@ -1028,6 +1156,110 @@ public final class Codegen {
             loopCtx.continueJumps.add(emit(Op.JMP, 0));
         }
 
+        private boolean isIntLitInRange(Expr e) {
+            if (e instanceof IntLit il) {
+                return il.value() >= Integer.MIN_VALUE && il.value() <= Integer.MAX_VALUE;
+            }
+            if (e instanceof UnaryExpr ue && ue.op().equals("-") && ue.operand() instanceof IntLit il) {
+                long v = -il.value();
+                return v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE;
+            }
+            return false;
+        }
+
+        private TypeKind inferNumericKind(Expr e) {
+            if (e instanceof IntLit) return null; // flexible literal (i32 or i64)
+            if (e instanceof FloatLit) return TypeKind.F64;
+            if (e instanceof BoolLit) return TypeKind.BOOL;
+            if (e instanceof IdentExpr id) {
+                VarInfo v = lookupOptional(id.name());
+                if (v != null) return v.vtype.kind();
+                ThisField tf = findThisField(id.name());
+                if (tf != null) return tf.sd().fields.get(tf.fieldIdx()).vtype.kind();
+                return TypeKind.I64;
+            }
+            if (e instanceof CastExpr ce) {
+                if (ce.targetType().equals("int")) return TypeKind.I32;
+                if (ce.targetType().equals("double")) return TypeKind.F64;
+                return TypeKind.I64;
+            }
+            if (e instanceof UnaryExpr ue) {
+                if (ue.op().equals("!")) return TypeKind.BOOL;
+                return inferNumericKind(ue.operand());
+            }
+            if (e instanceof BinaryExpr be) {
+                if (Set.of("&&", "||", "==", "!=", "<", "<=", ">", ">=").contains(be.op())) return TypeKind.BOOL;
+                TypeKind lk = inferNumericKind(be.left());
+                TypeKind rk = inferNumericKind(be.right());
+                if (lk == TypeKind.F64 || rk == TypeKind.F64) return TypeKind.F64;
+                if (lk == TypeKind.I64 || rk == TypeKind.I64) return TypeKind.I64;
+                if (lk == TypeKind.I32 || rk == TypeKind.I32) return TypeKind.I32;
+                return null;
+            }
+            if (e instanceof CallExpr ce) {
+                String mangled = staticMethods.get(item.ownerClass() + "#" + ce.callee());
+                if (mangled == null) mangled = unqualifiedFuncs.get(ce.callee());
+                if (mangled != null && funcSigs.containsKey(mangled)) {
+                    FuncSig fs = funcSigs.get(mangled);
+                    if (!fs.returnTypes().isEmpty()) return fs.returnTypes().get(0).kind();
+                }
+                return TypeKind.I64;
+            }
+            if (e instanceof MethodCallExpr mc) {
+                if (mc.target() instanceof IdentExpr id && id.name().equals("Math")) return TypeKind.F64;
+                if (mc.target() instanceof IdentExpr id && lookupOptional(id.name()) == null
+                        && staticMethods.containsKey(id.name() + "#" + mc.method())) {
+                    FuncSig fs = funcSigs.get(staticMethods.get(id.name() + "#" + mc.method()));
+                    if (!fs.returnTypes().isEmpty()) return fs.returnTypes().get(0).kind();
+                }
+                if (mc.method().equals("size") || mc.method().equals("length")) return TypeKind.I64;
+                if (mc.method().equals("get") && mc.target() instanceof IdentExpr id) {
+                    VarInfo v = lookupOptional(id.name());
+                    if (v != null && v.vtype.isRefVec()) return v.vtype.elemKind();
+                }
+                return TypeKind.I64;
+            }
+            return TypeKind.I64;
+        }
+
+        private ValueType compileExprExpected(Expr expr, ValueType expected, int targetR, Set<Integer> avoid) {
+            if (expected != null && expected.kind() == TypeKind.I32) {
+                if (expr instanceof IntLit il && il.value() >= Integer.MIN_VALUE && il.value() <= Integer.MAX_VALUE) {
+                    emit(Op.PUSH_I32, (int) il.value());
+                    return ValueType.i32();
+                }
+                if (expr instanceof UnaryExpr ue && ue.op().equals("-") && ue.operand() instanceof IntLit il) {
+                    long v = -il.value();
+                    if (v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE) {
+                        emit(Op.PUSH_I32, (int) v);
+                        return ValueType.i32();
+                    }
+                }
+                ValueType vt = compileExpr(expr, targetR, avoid);
+                if (vt.kind() == TypeKind.I64) {
+                    emit(Op.I64_TO_I32);
+                    return ValueType.i32();
+                }
+                return vt;
+            }
+            ValueType vt = compileExpr(expr, targetR, avoid);
+            if (expected != null) {
+                if (expected.kind() == TypeKind.I64 && vt.kind() == TypeKind.I32) {
+                    emit(Op.I32_TO_I64);
+                    return ValueType.i64();
+                }
+                if (expected.kind() == TypeKind.F64 && vt.kind() == TypeKind.I32) {
+                    emit(Op.I32_TO_F64);
+                    return ValueType.f64();
+                }
+                if (expected.kind() == TypeKind.F64 && vt.kind() == TypeKind.I64) {
+                    emit(Op.I64_TO_F64);
+                    return ValueType.f64();
+                }
+            }
+            return vt;
+        }
+
         private ValueType compileExpr(Expr expr, int targetR, Set<Integer> avoid) {
             if (expr instanceof IntLit il) { emit(Op.PUSH_I64, il.value()); return ValueType.i64(); }
             if (expr instanceof FloatLit fl) { emit(Op.PUSH_F64, Double.doubleToRawLongBits(fl.value())); return ValueType.f64(); }
@@ -1059,6 +1291,7 @@ public final class Codegen {
                 ValueType vt = compileExpr(ue.operand(), -1, avoid);
                 if (ue.op().equals("-")) {
                     if (vt.kind() == TypeKind.F64) { emit(Op.FNEG); return ValueType.f64(); }
+                    if (vt.kind() == TypeKind.I32) { emit(Op.I32_NEG); return ValueType.i32(); }
                     emit(Op.NEG);
                     return ValueType.i64();
                 }
@@ -1068,10 +1301,17 @@ public final class Codegen {
             if (expr instanceof CastExpr ce) {
                 ValueType vt = compileExpr(ce.operand(), -1, avoid);
                 if (ce.targetType().equals("double")) {
-                    if (vt.kind() == TypeKind.I64) emit(Op.I64_TO_F64);
+                    if (vt.kind() == TypeKind.I32) emit(Op.I32_TO_F64);
+                    else if (vt.kind() == TypeKind.I64) emit(Op.I64_TO_F64);
                     return ValueType.f64();
                 }
+                if (ce.targetType().equals("int")) {
+                    if (vt.kind() == TypeKind.F64) emit(Op.F64_TO_I32);
+                    else if (vt.kind() == TypeKind.I64) emit(Op.I64_TO_I32);
+                    return ValueType.i32();
+                }
                 if (vt.kind() == TypeKind.F64) emit(Op.F64_TO_I64);
+                else if (vt.kind() == TypeKind.I32) emit(Op.I32_TO_I64);
                 return ValueType.i64();
             }
             if (expr instanceof BinaryExpr be) {
@@ -1094,8 +1334,24 @@ public final class Codegen {
                     code.get(jEnd).arg0 = code.size();
                     return ValueType.boolType();
                 }
-                ValueType lt = compileExpr(be.left(), -1, avoid);
-                ValueType rt = compileExpr(be.right(), -1, avoid);
+                TypeKind lkHint = inferNumericKind(be.left());
+                TypeKind rkHint = inferNumericKind(be.right());
+                boolean useI32 = (lkHint == TypeKind.I32 && (rkHint == TypeKind.I32 || (rkHint == null && isIntLitInRange(be.right()))))
+                        || (rkHint == TypeKind.I32 && (lkHint == TypeKind.I32 || (lkHint == null && isIntLitInRange(be.left()))));
+                ValueType targetPairType = null;
+                if (useI32) {
+                    targetPairType = ValueType.i32();
+                } else if (lkHint == TypeKind.F64 || rkHint == TypeKind.F64) {
+                    targetPairType = ValueType.f64();
+                } else if (lkHint == TypeKind.I32 || rkHint == TypeKind.I32) {
+                    targetPairType = ValueType.i64();
+                }
+                ValueType lt = targetPairType != null
+                        ? compileExprExpected(be.left(), targetPairType, -1, avoid)
+                        : compileExpr(be.left(), -1, avoid);
+                ValueType rt = targetPairType != null
+                        ? compileExprExpected(be.right(), targetPairType, -1, avoid)
+                        : compileExpr(be.right(), -1, avoid);
                 if (lt.isRefStr() && rt.isRefStr()) {
                     if (be.op().equals("+")) {
                         boolean useT = targetR >= 0 && !openVecRegions.contains(targetR) && (avoid == null || !avoid.contains(targetR));
@@ -1123,12 +1379,40 @@ public final class Codegen {
                         default -> throw new CompileException("Line " + be.line() + ": unsupported double op " + be.op());
                     };
                 }
+                if (lt.kind() == TypeKind.I32 && rt.kind() == TypeKind.I32) {
+                    return switch (be.op()) {
+                        case "+" -> { emit(Op.I32_ADD); yield ValueType.i32(); }
+                        case "-" -> { emit(Op.I32_SUB); yield ValueType.i32(); }
+                        case "*" -> { emit(Op.I32_MUL); yield ValueType.i32(); }
+                        case "/" -> { emit(Op.I32_DIV); yield ValueType.i32(); }
+                        case "%" -> { emit(Op.I32_MOD); yield ValueType.i32(); }
+                        case "&" -> { emit(Op.I32_BAND); yield ValueType.i32(); }
+                        case "|" -> { emit(Op.I32_BOR); yield ValueType.i32(); }
+                        case "^" -> { emit(Op.I32_BXOR); yield ValueType.i32(); }
+                        case "<<" -> { emit(Op.I32_SHL); yield ValueType.i32(); }
+                        case ">>" -> { emit(Op.I32_SHR); yield ValueType.i32(); }
+                        case ">>>" -> { emit(Op.I32_USHR); yield ValueType.i32(); }
+                        case "==" -> { emit(Op.I32_EQ); yield ValueType.boolType(); }
+                        case "!=" -> { emit(Op.I32_NEQ); yield ValueType.boolType(); }
+                        case "<" -> { emit(Op.I32_LT); yield ValueType.boolType(); }
+                        case "<=" -> { emit(Op.I32_LE); yield ValueType.boolType(); }
+                        case ">" -> { emit(Op.I32_GT); yield ValueType.boolType(); }
+                        case ">=" -> { emit(Op.I32_GE); yield ValueType.boolType(); }
+                        default -> throw new CompileException("Line " + be.line() + ": unsupported int op " + be.op());
+                    };
+                }
                 return switch (be.op()) {
                     case "+" -> { emit(Op.ADD); yield ValueType.i64(); }
                     case "-" -> { emit(Op.SUB); yield ValueType.i64(); }
                     case "*" -> { emit(Op.MUL); yield ValueType.i64(); }
                     case "/" -> { emit(Op.DIV); yield ValueType.i64(); }
                     case "%" -> { emit(Op.MOD); yield ValueType.i64(); }
+                    case "&" -> { emit(Op.BAND); yield ValueType.i64(); }
+                    case "|" -> { emit(Op.BOR); yield ValueType.i64(); }
+                    case "^" -> { emit(Op.BXOR); yield ValueType.i64(); }
+                    case "<<" -> { emit(Op.SHL); yield ValueType.i64(); }
+                    case ">>" -> { emit(Op.SHR); yield ValueType.i64(); }
+                    case ">>>" -> { emit(Op.USHR); yield ValueType.i64(); }
                     case "==" -> { emit(Op.EQ); yield ValueType.boolType(); }
                     case "!=" -> { emit(Op.NEQ); yield ValueType.boolType(); }
                     case "<" -> { emit(Op.LT); yield ValueType.boolType(); }
@@ -1260,7 +1544,7 @@ public final class Codegen {
                     emit(Op.COPY_STRUCT, fdef.vtype.structIdx());
                     popScope();
                 } else {
-                    ValueType vt = compileExpr(argExpr, -1, childAvoid);
+                    ValueType vt = compileExprExpected(argExpr, fdef.vtype, -1, childAvoid);
                     if (fdef.vtype.kind() == TypeKind.UNION) {
                         packToUnionIfNeeded(vt, fdef.vtype, argExpr.line(), -1, childAvoid);
                     }
@@ -1310,8 +1594,9 @@ public final class Codegen {
                 Set<Integer> childAvoid = new HashSet<>(av);
                 childAvoid.add(r);
                 for (int i = 0; i < expr.args().size(); i++) {
-                    ValueType at = compileExpr(expr.args().get(i), -1, childAvoid);
-                    at = packToUnionIfNeeded(at, ctorSig.paramTypes().get(i + 1), expr.line(), -1, childAvoid);
+                    ValueType expectedPt = ctorSig.paramTypes().get(i + 1);
+                    ValueType at = compileExprExpected(expr.args().get(i), expectedPt, -1, childAvoid);
+                    at = packToUnionIfNeeded(at, expectedPt, expr.line(), -1, childAvoid);
                     argTypes.add(at);
                 }
                 emitInvoke(ctorSig, argTypes, expr.line(), -1, childAvoid);
@@ -1386,8 +1671,9 @@ public final class Codegen {
             }
             List<ValueType> argTypes = new ArrayList<>();
             for (int i = 0; i < expr.args().size(); i++) {
-                ValueType at = compileExpr(expr.args().get(i), -1, avoid);
-                at = packToUnionIfNeeded(at, callee.paramTypes().get(i), expr.line(), -1, avoid);
+                ValueType expectedPt = callee.paramTypes().get(i);
+                ValueType at = compileExprExpected(expr.args().get(i), expectedPt, -1, avoid);
+                at = packToUnionIfNeeded(at, expectedPt, expr.line(), -1, avoid);
                 argTypes.add(at);
             }
             return emitInvoke(callee, argTypes, expr.line(), targetR, avoid);
@@ -1401,7 +1687,8 @@ public final class Codegen {
                     && fe.field().equals("out")
                     && expr.method().equals("println")) {
                 ValueType vt = compileExpr(expr.args().get(0), -1, avoid);
-                if (vt.kind() == TypeKind.I64) emit(Op.PRINT_I64);
+                if (vt.kind() == TypeKind.I32) emit(Op.PRINT_I32);
+                else if (vt.kind() == TypeKind.I64) emit(Op.PRINT_I64);
                 else if (vt.kind() == TypeKind.F64) emit(Op.PRINT_F64);
                 else if (vt.kind() == TypeKind.BOOL) emit(Op.PRINT_BOOL);
                 else if (vt.isRefStr()) emit(Op.PRINT_STR);
@@ -1417,7 +1704,8 @@ public final class Codegen {
                     && (expr.method().equals("sqrt") || expr.method().equals("sin")
                         || expr.method().equals("cos") || expr.method().equals("abs"))) {
                 ValueType vt = compileExpr(expr.args().get(0), -1, avoid);
-                if (vt.kind() == TypeKind.I64) emit(Op.I64_TO_F64);
+                if (vt.kind() == TypeKind.I32) emit(Op.I32_TO_F64);
+                else if (vt.kind() == TypeKind.I64) emit(Op.I64_TO_F64);
                 else if (vt.kind() != TypeKind.F64) throw new CompileException("Line " + expr.line() + ": Math." + expr.method() + " expects numeric argument");
                 switch (expr.method()) {
                     case "sqrt" -> emit(Op.FSQRT);
@@ -1434,8 +1722,9 @@ public final class Codegen {
                 FuncSig callee = funcSigs.get(staticMethods.get(id.name() + "#" + expr.method()));
                 List<ValueType> argTypes = new ArrayList<>();
                 for (int i = 0; i < expr.args().size(); i++) {
-                    ValueType at = compileExpr(expr.args().get(i), -1, avoid);
-                    at = packToUnionIfNeeded(at, callee.paramTypes().get(i), expr.line(), -1, avoid);
+                    ValueType expectedPt = callee.paramTypes().get(i);
+                    ValueType at = compileExprExpected(expr.args().get(i), expectedPt, -1, avoid);
+                    at = packToUnionIfNeeded(at, expectedPt, expr.line(), -1, avoid);
                     argTypes.add(at);
                 }
                 return emitInvoke(callee, argTypes, expr.line(), targetR, avoid);
@@ -1460,11 +1749,11 @@ public final class Codegen {
                     }
                     Expr arg = expr.args().get(0);
                     if (var.vecElemKind == TypeKind.I64) {
-                        ValueType vt = compileExpr(arg, -1, avoid);
+                        ValueType vt = compileExprExpected(arg, ValueType.i64(), -1, avoid);
                         if (vt.kind() != TypeKind.I64) throw new CompileException("Line " + expr.line() + ": add expects long/int");
                         emit(Op.VEC_PUSH_I64, var.region);
                     } else if (var.vecElemKind == TypeKind.F64) {
-                        ValueType vt = compileExpr(arg, -1, avoid);
+                        ValueType vt = compileExprExpected(arg, ValueType.f64(), -1, avoid);
                         if (vt.kind() != TypeKind.F64) throw new CompileException("Line " + expr.line() + ": add expects double");
                         emit(Op.VEC_PUSH_F64, var.region);
                     } else {
@@ -1495,8 +1784,9 @@ public final class Codegen {
                                     List<ValueType> argTypes = new ArrayList<>();
                                     argTypes.add(objVt);
                                     for (int i = 0; i < ne.args().size(); i++) {
-                                        ValueType at = compileExpr(ne.args().get(i), -1, av);
-                                        at = packToUnionIfNeeded(at, ctorSig.paramTypes().get(i + 1), ne.line(), -1, av);
+                                        ValueType expectedPt = ctorSig.paramTypes().get(i + 1);
+                                        ValueType at = compileExprExpected(ne.args().get(i), expectedPt, -1, av);
+                                        at = packToUnionIfNeeded(at, expectedPt, ne.line(), -1, av);
                                         argTypes.add(at);
                                     }
                                     emitInvoke(ctorSig, argTypes, ne.line(), -1, av);
@@ -1531,19 +1821,29 @@ public final class Codegen {
                 return switch (expr.method()) {
                     case "size" -> { emit(Op.VEC_LEN); yield ValueType.i64(); }
                     case "get" -> {
-                        compileExpr(expr.args().get(0), -1, avoid);
+                        Expr idxExpr = expr.args().get(0);
+                        if (idxExpr instanceof IntLit il && il.value() >= 0 && il.value() <= Integer.MAX_VALUE) {
+                            emit(Op.PUSH_I32, (int) il.value());
+                        } else {
+                            compileExpr(idxExpr, -1, avoid);
+                        }
                         if (recvT.elemKind() == TypeKind.I64) { emit(Op.VEC_GET_I64); yield ValueType.i64(); }
                         if (recvT.elemKind() == TypeKind.F64) { emit(Op.VEC_GET_F64); yield ValueType.f64(); }
                         emit(Op.VEC_GET_ELEM_REF, recvT.structIdx());
                         yield ValueType.refStruct(recvT.region(), recvT.structIdx());
                     }
                     case "set" -> {
-                        compileExpr(expr.args().get(0), -1, avoid);
+                        Expr idxExpr = expr.args().get(0);
+                        if (idxExpr instanceof IntLit il && il.value() >= 0 && il.value() <= Integer.MAX_VALUE) {
+                            emit(Op.PUSH_I32, (int) il.value());
+                        } else {
+                            compileExpr(idxExpr, -1, avoid);
+                        }
                         if (recvT.elemKind() == TypeKind.I64) {
-                            compileExpr(expr.args().get(1), -1, avoid);
+                            compileExprExpected(expr.args().get(1), ValueType.i64(), -1, avoid);
                             emit(Op.VEC_SET_I64);
                         } else if (recvT.elemKind() == TypeKind.F64) {
-                            compileExpr(expr.args().get(1), -1, avoid);
+                            compileExprExpected(expr.args().get(1), ValueType.f64(), -1, avoid);
                             emit(Op.VEC_SET_F64);
                         } else {
                             emit(Op.VEC_GET_ELEM_REF, recvT.structIdx());
@@ -1576,14 +1876,14 @@ public final class Codegen {
             if (recvT.isRefMap()) {
                 return switch (expr.method()) {
                     case "put" -> {
-                        compileExpr(expr.args().get(0), -1, avoid);
-                        compileExpr(expr.args().get(1), -1, avoid);
+                        compileExprExpected(expr.args().get(0), ValueType.i64(), -1, avoid);
+                        compileExprExpected(expr.args().get(1), ValueType.i64(), -1, avoid);
                         emit(Op.MAP_SET);
                         yield ValueType.voidType();
                     }
-                    case "get" -> { compileExpr(expr.args().get(0), -1, avoid); emit(Op.MAP_GET); yield ValueType.i64(); }
+                    case "get" -> { compileExprExpected(expr.args().get(0), ValueType.i64(), -1, avoid); emit(Op.MAP_GET); yield ValueType.i64(); }
                     case "size" -> { emit(Op.MAP_LEN); yield ValueType.i64(); }
-                    case "remove" -> { compileExpr(expr.args().get(0), -1, avoid); emit(Op.MAP_DELETE); yield ValueType.voidType(); }
+                    case "remove" -> { compileExprExpected(expr.args().get(0), ValueType.i64(), -1, avoid); emit(Op.MAP_DELETE); yield ValueType.voidType(); }
                     default -> throw new CompileException("Line " + expr.line() + ": unsupported HashMap method '" + expr.method() + "'");
                 };
             }
@@ -1597,8 +1897,9 @@ public final class Codegen {
                     List<ValueType> argTypes = new ArrayList<>();
                     argTypes.add(recvT);
                     for (int i = 0; i < expr.args().size(); i++) {
-                        ValueType at = compileExpr(expr.args().get(i), -1, avoid);
-                        at = packToUnionIfNeeded(at, callee.paramTypes().get(i + 1), expr.line(), -1, avoid);
+                        ValueType expectedPt = callee.paramTypes().get(i + 1);
+                        ValueType at = compileExprExpected(expr.args().get(i), expectedPt, -1, avoid);
+                        at = packToUnionIfNeeded(at, expectedPt, expr.line(), -1, avoid);
                         argTypes.add(at);
                     }
                     return emitInvoke(callee, argTypes, expr.line(), targetR, avoid);

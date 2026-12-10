@@ -12,6 +12,7 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 
 | Hex | Mnemonic | Operands | Stack Effect | Description |
 | :--- | :--- | :--- | :--- | :--- |
+| `0x08` | `PUSH_I32` | `arg0: i32` | `[ -> i32 ]` | Push 32-bit signed integer literal |
 | `0x01` | `PUSH_I64` | `arg0: i64` | `[ -> i64 ]` | Push 64-bit signed integer literal |
 | `0x02` | `PUSH_F64` | `arg0: i64` | `[ -> f64 ]` | Push IEEE-754 double (bit-cast in `arg0`) |
 | `0x03` | `PUSH_BOOL` | `arg0: 0\|1` | `[ -> bool ]` | Push boolean constant |
@@ -33,6 +34,8 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 | `0x16`–`0x1B` | `EQ`, `NEQ`, `LT`, `LE`, `GT`, `GE` | `[ a, b -> bool ]` | `EQ`/`NEQ` accept `i64` or `bool`; ordering ops require `i64` |
 | `0x1C` | `NOT` | `[ a -> !a ]` | Boolean negation |
 | `0x1D`–`0x1E` | `AND`, `OR` | `[ a, b -> bool ]` | Non-short-circuiting boolean ops (compiler emits jumps for short-circuit `&&`/`\|\|`) |
+| `0x8A`–`0x8F` | `BAND`, `BOR`, `BXOR`, `SHL`, `SHR`, `USHR` | `[ a, b -> i64 ]` | 64-bit bitwise (`&`, `\|`, `^`) and shift (`<<`, `>>`, `>>>`) operations |
+| `0x90`–`0x9F`, `0xA0`–`0xA6` | `I32_ADD`..`I32_GE`, `I32_TO_I64`, `I64_TO_I32`, `I32_TO_F64`, `F64_TO_I32` | `[ i32, ... -> i32\|bool\|i64\|f64 ]` | Native 32-bit `int` arithmetic, bitwise, shift, comparison (`IF_ICMPxx` fused), `IINC`-fused counted loops, and conversions (enables HotSpot C2 range-check elimination via `Integer.compareUnsigned`) |
 
 ### 1.3 Float64 Arithmetic & Conversions
 
@@ -40,7 +43,7 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 | :--- | :--- | :--- | :--- |
 | `0x50`–`0x53` | `FADD`, `FSUB`, `FMUL`, `FDIV` | `[ a, b -> f64 ]` | `FDIV` traps on `b == 0.0` |
 | `0x54` | `FNEG` | `[ a -> -a ]` | `f64` negation |
-| `0x5D` | `FSQRT` | `[ a -> sqrt(a) ]` | IEEE-754 square root (`Math.sqrt`) |
+| `0x5D`–`0x60` | `FSQRT`, `FSIN`, `FCOS`, `FABS` | `[ a -> f64 ]` | IEEE-754 `Math.sqrt`, `Math.sin`, `Math.cos`, `Math.abs` |
 | `0x55`–`0x5A` | `FEQ`, `FNEQ`, `FLT`, `FLE`, `FGT`, `FGE` | `[ a, b -> bool ]` | IEEE-754 comparisons |
 | `0x5B` | `I64_TO_F64` | `[ i64 -> f64 ]` | Convert `i64` to `f64` |
 | `0x5C` | `F64_TO_I64` | `[ f64 -> i64 ]` | Truncate `f64` toward zero to `i64` |
@@ -105,6 +108,7 @@ Notation: `[before -> after]` shows the operand stack top on the right.
 
 | Hex | Mnemonic | Stack Effect |
 | :--- | :--- | :--- |
+| `0x45` | `PRINT_I32` | `[ i32 -> ]` |
 | `0x40` | `PRINT_I64` | `[ i64 -> ]` |
 | `0x41` | `PRINT_VEC_I64` | `[ ref<_, vec<i64>> -> ]` |
 | `0x42` | `PRINT_F64` | `[ f64 -> ]` |

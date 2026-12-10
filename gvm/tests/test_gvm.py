@@ -996,6 +996,230 @@ class TestGVM(unittest.TestCase):
             self.assertIn("Verified exact 7-way book match (50000 events):", run.stdout)
             self.assertIn("final off-heap = 0 B", run.stdout)
 
+    def test_i32_counted_loops_bitwise_and_allocating_veclen_hoisting(self) -> None:
+        src = """
+            package demo;
+            import java.util.ArrayList;
+
+            public class IntBitwiseDemo {
+                static class Slot {
+                    long key;
+                    double weight;
+                    Slot(long key, double weight) {
+                        this.key = key;
+                        this.weight = weight;
+                    }
+                }
+
+                static double dotAndShift(ArrayList<Double> a, ArrayList<Double> b, int n) {
+                    double s = 0.0;
+                    for (int i = 0; i < n; i++) {
+                        s = s + a.get(i) * b.get(i);
+                    }
+                    return s;
+                }
+
+                static int bitMix32(int x, int mask) {
+                    int a = ((x << 3) ^ (x >>> 2)) & mask;
+                    int b = (a | 7) >> 1;
+                    return b;
+                }
+
+                static long bitMix64(long x, long mask) {
+                    long a = ((x << 5) ^ (x >>> 3)) & mask;
+                    long b = (a | 15L) >> 2;
+                    return b;
+                }
+
+                public static void main(String[] args) {
+                    ArrayList<Double> a = new ArrayList<>();
+                    ArrayList<Double> b = new ArrayList<>();
+                    for (int i = 0; i < 8; i++) {
+                        a.add((double) (i + 1));
+                        b.add((double) (10 - i));
+                    }
+                    System.out.println((long) dotAndShift(a, b, 8));
+                    System.out.println(bitMix32(12345, 255));
+                    System.out.println(bitMix64(987654321L, 1023L));
+
+                    ArrayList<Slot> slots = new ArrayList<>();
+                    slots.add(new Slot(10L, 2.0));
+                    long sum = 0L;
+                    for (int i = 0; i < 5; i++) {
+                        int idx = (int) slots.size();
+                        slots.add(new Slot((long) idx, (double) (idx << 1)));
+                        sum = sum + slots.get(idx).key + (long) slots.get(idx).weight;
+                    }
+                    System.out.println(sum);
+                }
+            }
+            """
+        arena_src = """
+            package demo;
+            import gvm.runtime.GvmArena;
+            import java.util.ArrayList;
+
+            public class SlotArena {
+                static class Slot {
+                    long key;
+                    double weight;
+                    Slot(long key, double weight) {
+                        this.key = key;
+                        this.weight = weight;
+                    }
+                }
+
+                public static ArrayList<Slot> create(GvmArena arena) {
+                    ArrayList<Slot> slots = new ArrayList<>();
+                    slots.add(new Slot(10L, 2.0));
+                    return slots;
+                }
+
+                public static long growAndRead(GvmArena arena, ArrayList<Slot> slots, int extra) {
+                    long sum = 0L;
+                    for (int i = 0; i < extra; i++) {
+                        int idx = (int) slots.size();
+                        slots.add(new Slot((long) idx, (double) (idx << 1)));
+                        sum = sum + slots.get(idx).key + (long) slots.get(idx).weight;
+                    }
+                    return sum;
+                }
+            }
+            """
+        with tempfile.TemporaryDirectory() as tmp:
+            jless_path = Path(tmp) / "IntBitwiseDemo.jless"
+            jless_path.write_text(src, encoding="utf-8")
+            arena_path = Path(tmp) / "SlotArena.jless"
+            arena_path.write_text(arena_src, encoding="utf-8")
+            subprocess.run(
+                ["java", "-cp", self.compiler_cp, "gvm.compiler.JlessCompiler", str(jless_path), str(arena_path), "-d", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            javap = subprocess.run(
+                ["java", "-m", "jdk.jdeps/com.sun.tools.javap.Main", "-c", "-p", "-cp", tmp, "demo.IntBitwiseDemo"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("iinc", javap.stdout)
+            self.assertIn("if_icmpge", javap.stdout)
+            self.assertIn("vecGetF64LenInt", javap.stdout)
+
+            javap_arena = subprocess.run(
+                ["java", "-m", "jdk.jdeps/com.sun.tools.javap.Main", "-c", "-p", "-cp", tmp, "demo.SlotArena"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("vecGetStructFieldLenInt", javap_arena.stdout)
+            self.assertIn("vecGetStructFieldF64LenInt", javap_arena.stdout)
+
+            run = subprocess.run(
+                ["java", "-cp", f"{tmp}:{self.compiler_cp}", "demo.IntBitwiseDemo"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            exp_m32 = (((((12345 << 3) ^ (12345 >> 2)) & 255) | 7) >> 1)
+            exp_m64 = (((((987654321 << 5) ^ (987654321 >> 3)) & 1023) | 15) >> 2)
+            self.assertEqual(
+                run.stdout.strip().splitlines(),
+                ["192", str(exp_m32), str(exp_m64), "45"],
+            )
+
+            # Also run SlotArena from Java to exercise allocating vecLen reload!
+            harness = Path(tmp) / "RunSlotArena.java"
+            harness.write_text(
+                """
+                import gvm.runtime.GvmArena;
+                import demo.SlotArena;
+                public class RunSlotArena {
+                    public static void main(String[] args) {
+                        try (GvmArena a = GvmArena.open(4096)) {
+                            long h = SlotArena.create(a);
+                            System.out.println(SlotArena.growAndRead(a, h, 5));
+                        }
+                    }
+                }
+                """,
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", tmp, "-cp", f"{tmp}:{self.compiler_cp}", str(harness)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            run_arena = subprocess.run(
+                ["java", "-cp", f"{tmp}:{self.compiler_cp}", "RunSlotArena"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run_arena.stdout.strip(), "45")
+
+    def test_automatic_long_loop_versioning_and_fallback(self) -> None:
+        src = """
+            package demo;
+            import java.util.ArrayList;
+
+            public class LoopOptDemo {
+                static double axpyLong(ArrayList<Double> y, ArrayList<Double> x, double a, long start, long n) {
+                    for (long i = start; i < n; i++) {
+                        if (i < 0) continue;
+                        y.set(i, y.get(i) + a * x.get(i));
+                    }
+                    double s = 0.0;
+                    for (long k = 0; k < n; k++) {
+                        s = s + y.get(k);
+                    }
+                    return s;
+                }
+
+                public static void main(String[] args) {
+                    ArrayList<Double> y = new ArrayList<>();
+                    ArrayList<Double> x = new ArrayList<>();
+                    for (long i = 0; i < 6; i++) {
+                        y.add((double) i);
+                        x.add(2.0);
+                    }
+                    // Fast I32 versioned path (start >= 0)
+                    System.out.println((long) axpyLong(y, x, 3.0, 0, 6));
+                    // 64-bit fallback path (start < 0 triggers range guard -> exact slow loop)
+                    System.out.println((long) axpyLong(y, x, 1.0, -2, 6));
+                }
+            }
+            """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "LoopOptDemo.jless"
+            p.write_text(src, encoding="utf-8")
+            subprocess.run(
+                ["java", "-cp", self.compiler_cp, "gvm.compiler.JlessCompiler", str(p), "-d", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            javap = subprocess.run(
+                ["java", "-m", "jdk.jdeps/com.sun.tools.javap.Main", "-c", "-p", "-cp", tmp, "demo.LoopOptDemo"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("iinc", javap.stdout)
+            self.assertIn("if_icmpge", javap.stdout)
+            self.assertIn("vecGetF64LenInt", javap.stdout)
+            self.assertIn("_gvm$LoopOptDemo__axpyLong$fast", javap.stdout)
+            run = subprocess.run(
+                ["java", "-cp", f"{tmp}:{self.compiler_cp}", "demo.LoopOptDemo"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            # y starts [0,1,2,3,4,5] sum=15; +6*6=36 -> 51; +6*2=12 -> 63
+            self.assertEqual(run.stdout.strip().splitlines(), ["51", "63"])
+
 
 if __name__ == "__main__":
     unittest.main()

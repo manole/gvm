@@ -9,12 +9,12 @@ Official-checksum ports of two classic **Computer Language Benchmarks Game** wor
 
 | Benchmark | Implementation | Avg ms | P99 ms | ProcCPU ms | JVM Heap | GCs (GC ms) | Off-Heap Peak |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **`binary-trees` (`N=16 × 8`, G1GC)** | **`JLBinaryTrees.jless`** | **178.3** | **197.2** | **1,420** | **0 B** | **0 (0 ms)** | **6.00 MB** |
-| | `Java BinaryTrees (G1GC)` | 181.9 | 190.3 | 1,570 | 2,696 MB | 57 (187 ms) | — |
-| **`binary-trees` (`N=16 × 8`, ZGC)** | **`JLBinaryTrees.jless`** | **182.9** | **208.6** | **1,460** | **0 B** | **0 (0 ms)** | **6.00 MB** |
-| | `Java BinaryTrees (ZGC)` | 167.7 | 172.1 | 2,030 | 3,595 MB | 359 (757 ms) | — |
-| **`n-body` (`N=5M × 5`, G1GC/ZGC)** | **`JLNBody.jless`** | **971.1** | **971.4** | **4,850** | **0 B** | **0 (0 ms)** | **0.00 MB** |
-| | `Java NBody` | 734.0 | 739.5 | 3,690 | 0 B | 0 (0 ms) | — |
+| **`binary-trees` (`N=16 × 8`, G1GC)** | **`JLBinaryTrees.jless`** | **53.1** | **54.4** | **410** | **0 B** | **0 (0 ms)** | **6.00 MB** |
+| | `Java BinaryTrees (G1GC)` | 58.8 | 62.9 | 520 | 2,696 MB | 56 (78 ms) | — |
+| **`binary-trees` (`N=16 × 8`, ZGC)** | **`JLBinaryTrees.jless`** | **53.5** | **55.4** | **430** | **0 B** | **0 (0 ms)** | **6.00 MB** |
+| | `Java BinaryTrees (ZGC)` | 57.1 | 60.6 | 780 | 3,595 MB | 406 (394 ms) | — |
+| **`n-body` (`N=5M × 5`, ZGC)** | **`JLNBody.jless`** | 232.7 | 286.4 | 1,170 | **0 B** | **0 (0 ms)** | **0.00 MB** |
+| | `Java NBody` | **192.7** | **199.6** | **980** | 0 B | 0 (0 ms) | — |
 
 ## Run
 

@@ -14,11 +14,12 @@ public final class Bytecode {
     public static final int SLOT_SIZE = 8;
 
     public enum TypeKind {
-        VOID, I64, F64, BOOL, STRUCT, VEC, STR, MAP, UNION, REF
+        VOID, I32, I64, F64, BOOL, STRUCT, VEC, STR, MAP, UNION, REF
     }
 
     public record ValueType(TypeKind kind, int structIdx, TypeKind elemKind, int region) {
         public static ValueType voidType() { return new ValueType(TypeKind.VOID, -1, null, -1); }
+        public static ValueType i32() { return new ValueType(TypeKind.I32, -1, null, -1); }
         public static ValueType i64() { return new ValueType(TypeKind.I64, -1, null, -1); }
         public static ValueType f64() { return new ValueType(TypeKind.F64, -1, null, -1); }
         public static ValueType boolType() { return new ValueType(TypeKind.BOOL, -1, null, -1); }
@@ -117,8 +118,12 @@ public final class Bytecode {
     }
 
     public enum Op {
-        PUSH_I64, PUSH_F64, PUSH_BOOL, LOAD_LOCAL, STORE_LOCAL, POP, DUP,
-        ADD, SUB, MUL, DIV, MOD, NEG, EQ, NEQ, LT, LE, GT, GE, NOT, AND, OR,
+        PUSH_I32, PUSH_I64, PUSH_F64, PUSH_BOOL, LOAD_LOCAL, STORE_LOCAL, POP, DUP,
+        I32_ADD, I32_SUB, I32_MUL, I32_DIV, I32_MOD, I32_NEG,
+        I32_BAND, I32_BOR, I32_BXOR, I32_SHL, I32_SHR, I32_USHR,
+        I32_EQ, I32_NEQ, I32_LT, I32_LE, I32_GT, I32_GE,
+        I32_TO_I64, I64_TO_I32, I32_TO_F64, F64_TO_I32,
+        ADD, SUB, MUL, DIV, MOD, NEG, BAND, BOR, BXOR, SHL, SHR, USHR, EQ, NEQ, LT, LE, GT, GE, NOT, AND, OR,
         FADD, FSUB, FMUL, FDIV, FNEG, FSQRT, FSIN, FCOS, FABS, FEQ, FNEQ, FLT, FLE, FGT, FGE, I64_TO_F64, F64_TO_I64,
         JMP, JMP_IF_FALSE, INVOKE, RET, RET_VOID,
         MARK, RESET, ALLOC_STRUCT, GET_FIELD, SET_FIELD, GET_SUBSTRUCT_REF, COPY_STRUCT,
@@ -129,7 +134,7 @@ public final class Bytecode {
         PUSH_STR_LIT, STR_CONCAT, STR_LEN, STR_EQ,
         MAP_NEW, MAP_SET, MAP_GET, MAP_LEN, MAP_DELETE,
         UNION_PACK, UNION_TAG, UNION_UNPACK,
-        PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR, PRINT_VEC_I64
+        PRINT_I32, PRINT_I64, PRINT_F64, PRINT_BOOL, PRINT_STR, PRINT_VEC_I64
     }
 
     public static final class Instruction {

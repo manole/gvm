@@ -144,6 +144,11 @@ public final class GvmArena implements AutoCloseable {
         return stackId;
     }
 
+    /** Zero-branch fast path for pure GvmScopeOptimizer-verified local pooled arena calls. */
+    public ByteBuffer pooledSegment() {
+        return buffer;
+    }
+
     /**
      * Hot-path exit hook emitted into .jless arena bridges.
      * - Confined/pooled: no-op (eliminated by HotSpot C2).

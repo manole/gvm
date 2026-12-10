@@ -10,19 +10,19 @@ Full L3 Price-Time Priority (FIFO) exchange matching engine comparing auto-scope
 
 | GC Mode | Implementation | Orders/sec | Avg ms | ThrCPU ms | ProcCPU ms | JVM Heap | GCs (GC ms) | Off-Heap Peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **G1GC** | **`JLLimitOrderBook (@ZeroGc)`** | 13,484,051 | 74.2 | 369.7 | 370.0 | **0 B** | **0 (0)** | **9.43 MB** |
-| | `Java LimitOrderBook (GC)` | **20,906,927** | **47.8** | **221.6** | **250.0** | 356.62 MB | 5 (14) | — |
-| **ZGC** | **`JLLimitOrderBook (@ZeroGc)`** | **15,891,861** | **62.9** | **313.7** | **310.0** | **0 B** | **0 (0)** | **9.43 MB** |
-| | `Java LimitOrderBook (GC)` | 15,297,589 | 65.4 | 319.8 | 600.0 | 400.57 MB | 96 (306) | — |
+| **G1GC** | **`JLLimitOrderBook (@ZeroGc)`** | 17,094,412 | 58.5 | 291.4 | 290.0 | **0 B** | **0 (0)** | **9.43 MB** |
+| | `Java LimitOrderBook (GC)` | **22,692,686** | **44.1** | **208.0** | **240.0** | 356.62 MB | 5 (11) | — |
+| **ZGC** | **`JLLimitOrderBook (@ZeroGc)`** | 15,965,626 | 62.6 | 302.2 | **310.0** | **0 B** | **0 (0)** | **9.43 MB** |
+| | `Java LimitOrderBook (GC)` | **18,713,686** | **53.4** | **252.1** | 510.0 | 400.57 MB | 94 (338) | — |
 
 ### Per-Order Latency Distribution (`500,000` orders, in µs)
 
 | GC Mode | Implementation | P50 µs | P99 µs | P99.9 µs | P99.99 µs | **Max µs** | GCs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **G1GC** | **`JLLimitOrderBook (@ZeroGc)`** | 0.090 | 0.302 | 0.423 | 2.256 | **7.28** | **0** |
-| | `Java LimitOrderBook (GC)` | **0.051** | **0.190** | **0.303** | **0.972** | 1,417.00 | 1 |
-| **ZGC** | **`JLLimitOrderBook (@ZeroGc)`** | 0.079 | **0.294** | **0.418** | **2.580** | **138.75** | 4 |
-| | `Java LimitOrderBook (GC)` | **0.074** | 0.396 | 0.826 | 4.571 | 176.00 | 19 |
+| **G1GC** | **`JLLimitOrderBook (@ZeroGc)`** | 0.075 | 0.255 | 0.361 | 2.288 | **129.69** | **0** |
+| | `Java LimitOrderBook (GC)` | **0.047** | **0.170** | **0.263** | **0.874** | 1,483.43 | 1 |
+| **ZGC** | **`JLLimitOrderBook (@ZeroGc)`** | 0.069 | **0.249** | **0.380** | **5.470** | **48.48** | **0** |
+| | `Java LimitOrderBook (GC)` | **0.054** | 0.320 | 0.692 | 6.216 | 187.33 | 19 |
 
 ## Run
 

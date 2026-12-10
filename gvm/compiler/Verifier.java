@@ -207,6 +207,7 @@ public final class Verifier {
         Op op = ins.op;
 
         switch (op) {
+            case PUSH_I32 -> stack.add(new AbstractVal(ValueType.i32(), 0));
             case PUSH_I64 -> stack.add(new AbstractVal(ValueType.i64(), 0));
             case PUSH_F64 -> stack.add(new AbstractVal(ValueType.f64(), 0));
             case PUSH_BOOL -> stack.add(new AbstractVal(ValueType.boolType(), 0));
@@ -238,7 +239,37 @@ public final class Verifier {
                 }
                 locs.set(idx, v);
             }
-            case ADD, SUB, MUL, DIV, MOD -> {
+            case I32_ADD, I32_SUB, I32_MUL, I32_DIV, I32_MOD, I32_BAND, I32_BOR, I32_BXOR, I32_SHL, I32_SHR, I32_USHR -> {
+                expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
+                expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
+                stack.add(new AbstractVal(ValueType.i32(), 0));
+            }
+            case I32_NEG -> {
+                expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
+                stack.add(new AbstractVal(ValueType.i32(), 0));
+            }
+            case I32_EQ, I32_NEQ, I32_LT, I32_LE, I32_GT, I32_GE -> {
+                expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
+                expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
+                stack.add(new AbstractVal(ValueType.boolType(), 0));
+            }
+            case I32_TO_I64 -> {
+                expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
+                stack.add(new AbstractVal(ValueType.i64(), 0));
+            }
+            case I64_TO_I32 -> {
+                expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
+                stack.add(new AbstractVal(ValueType.i32(), 0));
+            }
+            case I32_TO_F64 -> {
+                expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
+                stack.add(new AbstractVal(ValueType.f64(), 0));
+            }
+            case F64_TO_I32 -> {
+                expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
+                stack.add(new AbstractVal(ValueType.i32(), 0));
+            }
+            case ADD, SUB, MUL, DIV, MOD, BAND, BOR, BXOR, SHL, SHR, USHR -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
                 stack.add(new AbstractVal(ValueType.i64(), 0));
@@ -493,7 +524,10 @@ public final class Verifier {
                 stack.add(new AbstractVal(ValueType.i64(), 0));
             }
             case VEC_GET_I64 -> {
-                expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
+                AbstractVal idx = pop(stack, fn.name, pc);
+                if (idx.vtype().kind() != TypeKind.I64 && idx.vtype().kind() != TypeKind.I32) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_I64 index must be i32 or i64");
+                }
                 AbstractVal ref = pop(stack, fn.name, pc);
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.I64) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_I64 requires vec<i64>");
@@ -502,14 +536,20 @@ public final class Verifier {
             }
             case VEC_SET_I64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
-                expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
+                AbstractVal idx = pop(stack, fn.name, pc);
+                if (idx.vtype().kind() != TypeKind.I64 && idx.vtype().kind() != TypeKind.I32) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_SET_I64 index must be i32 or i64");
+                }
                 AbstractVal ref = pop(stack, fn.name, pc);
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.I64) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_SET_I64 requires vec<i64>");
                 }
             }
             case VEC_GET_F64 -> {
-                expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
+                AbstractVal idx = pop(stack, fn.name, pc);
+                if (idx.vtype().kind() != TypeKind.I64 && idx.vtype().kind() != TypeKind.I32) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_F64 index must be i32 or i64");
+                }
                 AbstractVal ref = pop(stack, fn.name, pc);
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.F64) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_F64 requires vec<f64>");
@@ -518,7 +558,10 @@ public final class Verifier {
             }
             case VEC_SET_F64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
-                expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
+                AbstractVal idx = pop(stack, fn.name, pc);
+                if (idx.vtype().kind() != TypeKind.I64 && idx.vtype().kind() != TypeKind.I32) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_SET_F64 index must be i32 or i64");
+                }
                 AbstractVal ref = pop(stack, fn.name, pc);
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.F64) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_SET_F64 requires vec<f64>");
@@ -526,7 +569,10 @@ public final class Verifier {
             }
             case VEC_GET_ELEM_REF -> {
                 int sidx = (int) ins.arg0;
-                expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
+                AbstractVal idx = pop(stack, fn.name, pc);
+                if (idx.vtype().kind() != TypeKind.I64 && idx.vtype().kind() != TypeKind.I32) {
+                    throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_ELEM_REF index must be i32 or i64");
+                }
                 AbstractVal ref = pop(stack, fn.name, pc);
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.VEC || ref.vtype().structIdx() != sidx) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_ELEM_REF requires vec<struct>");
@@ -667,6 +713,7 @@ public final class Verifier {
                     }
                 }
             }
+            case PRINT_I32 -> expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
             case PRINT_I64 -> expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
             case PRINT_F64 -> expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
             case PRINT_BOOL -> expect(pop(stack, fn.name, pc), TypeKind.BOOL, fn.name, pc);

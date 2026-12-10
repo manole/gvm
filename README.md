@@ -38,7 +38,7 @@ python3 -m unittest discover -s gvm/tests -v
 
 ## Supported `.jless` / Java Features (v0.2)
 
-* **Types & Math:** `long`/`int` (`i64`), `double` (`f64`), `boolean`, `Math.sqrt` (`FSQRT`), `String` (`'static` literals + Data Stack `+`, `.length()`, `.equals()`), `ArrayList<T>` / `List<T>`, `HashMap<Long, Long>` / `Map<Long, Long>`, `GvmArena`, `var`.
+* **Types & Math:** Native 32-bit `int` (`i32` with `IINC` & `IF_ICMPxx` fusion for C2 range-check elimination), `long` (`i64`), `double` (`f64`), `boolean`, bitwise & shift operators (`&`, `|`, `^`, `<<`, `>>`, `>>>`), `Math.sqrt`/`sin`/`cos`/`abs`, `String` (`'static` literals + Data Stack `+`, `.length()`, `.equals()`), `ArrayList<T>` / `List<T>`, `HashMap<Long, Long>` / `Map<Long, Long>`, `GvmArena`, `var`.
 * **User-Defined Generics (Compile-Time Monomorphization):** Generic value classes & records (`class Box<T>`, `record Pair<A, B>`, `class ListNode<T>`, `class MapSlot<K, V>`), nested generics (`ArrayList<ListNode<Point>>`), diamond constructors (`new ListNode<>(...)`), and generic static methods with automatic type inference (`static <T> ArrayList<T> reverse(ArrayList<T> src)`).
 * **Automatic Zero-GC Interop (`GvmManaged`, `@ZeroGc` & `GvmScopeOptimizer`):** Stateful `.jless` collections (`JLRBTree`, `JLHashMap`) expose completely idiomatic Java APIs with **no `open()`, no `close()`, no `long root`, and no upfront capacity guessing** (`JLRBTree.create()`, `tree.insert(k, v)`, `tree.remove(k)` with free-list slot reuse; `JLHashMap.create()`, auto-rehashing 2× + backward-shift deletion with zero tombstones). `GvmScopeOptimizer` (built on JDK 25 `java.lang.classfile`) performs live-range escape analysis and **inter-procedural borrow-safe helper rewriting** (`helper$gvm`), scalar-replacing non-escaping locals onto pooled zero-GC arenas (`0 B` JVM heap, 16 MiB retention cap, deterministic `finally` release), failing the build on any `@ZeroGc` violation, and leaving non-`@ZeroGc` escaping instances on GC-reclaimed off-heap arenas.
 * **Value Classes, Records & Sealed Interfaces:** Flat inline value classes, `record` declarations, nested inline value classes, constructors, static & instance methods (`this`), and `sealed interface ... permits ...` lowered to inline tagged unions.
@@ -53,25 +53,30 @@ python3 -m unittest discover -s gvm/tests -v
 
 | Workload | `.jless` Avg / P99 | JDK Avg / P99 | `.jless` ThrCPU / ProcCPU | JDK ThrCPU / ProcCPU | `.jless` Heap / GCs | JDK Heap / GCs |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **JLArrayList\<Point\>** (100k × 20) | **2.67 / 3.94 ms** | 4.96 / 11.71 ms | **52.4 / 70 ms** | 56.5 / 160 ms | **0 B / 0** | 154.13 MB / 19 |
-| **JLLinkedList\<Point\>** (100k × 20) | **3.47 / 3.71 ms** | 9.09 / 19.65 ms | 69.0 / **110 ms** | **53.7** / 340 ms | **0 B / 0** | 106.81 MB / 16 |
-| **JLHashMap\<Long, Point\>** (50k × 20) | **12.11 / 19.13 ms** | 17.81 / 40.56 ms | 239.5 / **490 ms** | **143.5** / 590 ms | **0 B / 0** | 145.80 MB / 25 |
-| **JLRBTree** (100k × 15) | **56.58 / 57.19 ms** | 87.29 / 125.65 ms | **839.4 / 840 ms** | 1,064.2 / 1,740 ms | **0 B / 0** | 125.89 MB / 26 |
-| **Combined Pipeline** (all 4 × 15) | **35.74 / 38.56 ms** | 39.66 / 56.35 ms | 533.2 / **530 ms** | **492.7** / 730 ms | **0 B / 0** | 228.71 MB / 35 |
-| **Auto-Scoped Stateful JLRBTree** (50k × 10) | **29.23 / 29.45 ms** | 40.02 / 54.08 ms | **291.1 / 300 ms** | 318.1 / 510 ms | **0 B / 0** | 41.96 MB / 17 |
+| **JLArrayList\<Point\>** (100k × 20) | **1.26 / 2.88 ms** | 2.17 / 7.23 ms | **24.1 / 40 ms** | 29.2 / 50 ms | **0 B / 0** | 154.13 MB / 6 |
+| **JLLinkedList\<Point\>** (100k × 20) | **1.29 / 3.48 ms** | 3.64 / 13.56 ms | 25.8 / **50 ms** | **25.4** / 130 ms | **0 B / 0** | 106.81 MB / 11 |
+| **JLHashMap\<Long, Point\>** (50k × 20) | **4.05 / 4.43 ms** | 7.60 / 19.73 ms | 80.8 / **150 ms** | **69.1** / 250 ms | **0 B / 0** | 145.80 MB / 18 |
+| **JLRBTree** (100k × 15) | **15.40 / 15.54 ms** | 21.05 / 32.08 ms | 230.4 / **230 ms** | **226.4** / 460 ms | **0 B / 0** | 125.89 MB / 17 |
+| **Combined Pipeline** (all 4 × 15) | **9.56 / 9.63 ms** | 11.50 / 17.27 ms | 142.9 / **140 ms** | **126.9** / 240 ms | **0 B / 0** | 228.71 MB / 32 |
+| **Auto-Scoped Stateful JLRBTree** (50k × 10) | **7.97 / 8.19 ms** | 8.51 / 16.51 ms | 79.4 / **80 ms** | **68.4** / 100 ms | **0 B / 0** | 41.96 MB / 6 |
 
 ### 2. Computer Language Benchmarks Game — CLBG (`./samples/clbg/build.sh`, `-Xmx128m`)
 
 | Benchmark | Implementation | Avg ms | P99 ms | ProcCPU ms | JVM Heap | GCs (GC ms) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`binary-trees`** (`N=16 × 8`, G1GC) | **`JLBinaryTrees.jless`** | **178.3** | 197.2 | **1,420** | **0 B** | **0 (0 ms)** |
-| | `Java BinaryTrees (G1GC)` | 181.9 | **190.3** | 1,570 | 2,696 MB | 57 (187 ms) |
-| **`binary-trees`** (`N=16 × 8`, ZGC) | **`JLBinaryTrees.jless`** | 182.9 | 208.6 | **1,460** | **0 B** | **0 (0 ms)** |
-| | `Java BinaryTrees (ZGC)` | **167.7** | **172.1** | 2,030 | 3,595 MB | 359 (757 ms) |
-| **`n-body`** (`N=5M × 5`) | **`JLNBody.jless`** | 971.1 | 971.4 | 4,850 | **0 B** | **0 (0 ms)** |
-| | `Java NBody` | **734.0** | **739.5** | **3,690** | 0 B | 0 (0 ms) |
+| **`binary-trees`** (`N=16 × 8`, G1GC) | **`JLBinaryTrees.jless`** | **53.1** | **54.4** | **410** | **0 B** | **0 (0 ms)** |
+| | `Java BinaryTrees (G1GC)` | 58.8 | 62.9 | 520 | 2,696 MB | 56 (78 ms) |
+| **`binary-trees`** (`N=16 × 8`, ZGC) | **`JLBinaryTrees.jless`** | **53.5** | **55.4** | **430** | **0 B** | **0 (0 ms)** |
+| | `Java BinaryTrees (ZGC)` | 57.1 | 60.6 | 780 | 3,595 MB | 406 (394 ms) |
+| **`n-body`** (`N=5M × 5`, ZGC) | **`JLNBody.jless`** | 232.7 | 286.4 | 1,170 | **0 B** | **0 (0 ms)** |
+| | `Java NBody` | **192.7** | **199.6** | **980** | 0 B | 0 (0 ms) |
 
-> **Compiler & runtime highlights:** Native-order `DirectByteBuffer` off-heap slabs, emplace-at-tip (`VEC_EMPLACE_STRUCT`) with deferred `vecClose` length flushes, hoisted `ByteBuffer` & `vecLen` registers, direct `ByteBuffer` field/length loads, self-recursive `$fast` entry stubs, compare-and-branch fusion, and zero-branch `$pooled` bridges let `.jless` beat JDK collections on **wall time, P99, process CPU, and even single-thread `ThrCPU`** (`JLArrayList`, `JLRBTree`, `Auto-Scoped JLRBTree`) and beat G1GC Java on CLBG `binary-trees` wall time and process CPU (`1.39×` less process CPU than ZGC) with **0 B JVM heap and 0 GCs** (see [`spec/06-jvm-interop-and-jless.md`](gvm/spec/06-jvm-interop-and-jless.md)).
+### 3. NIST SciMark 2.0 & L3 Limit Order Book
+
+* **NIST SciMark 2.0** ([`samples/scimark/`](samples/scimark/README.md)): Small Composite **3,238.5 MFLOPS** (`0.74×`, beating Java on FFT **1.29×** & SOR **1.18×**, LU **5,974.5 MFLOPS**), Large Composite **2,979.0 MFLOPS** (`0.54×`, beating Java on FFT **1.35×** & SOR **1.04×**, LU **6,726.1 MFLOPS**), **0 B** JVM heap (vs 46.23 MB Java).
+* **L3 Limit Order Book** ([`samples/orderbook/`](samples/orderbook/README.md)): **17.09M ops/s** (G1GC, P50 **0.075 µs**, P99 **0.255 µs**, Max **129.7 µs** vs 1,483 µs, 0 GCs) and **15.97M ops/s** (ZGC, **1.65×** less ProcCPU, **1.82×** faster P99.9, **3.86×** lower Max spike, 0 GCs vs 94), **9.43 MB** off-heap peak, **0 B** JVM heap.
+
+> **Compiler & runtime highlights:** Automatic 3-stage GVM-IR counted-loop specialization (`LoopOptimizer`: static in-place constant-bounded `I32` loops, single-branch bitmask range guards, loop-carried index narrowing, and exact `I64` fallback — all re-verified by `Verifier`), native 32-bit `I32` ops (`IINC` + `IF_ICMPxx` + `Integer.compareUnsigned` with explicit `athrow` for HotSpot C2 range-check elimination), bitwise & shift ops, direct short-circuit conditional branching (`&&`/`||`/`!`), power-of-2 modulo fast path (`remI64`), native-order `DirectByteBuffer` off-heap slabs, emplace-at-tip (`VEC_EMPLACE_STRUCT`) with lazy `vecFlushLen`, hoisted `ByteBuffer` & `int vecLen` registers (including across allocating functions), generalized `$fast` pure-helper ABI, and direct `pooledSegment()` `$pooled` bridges (see [`spec/06-jvm-interop-and-jless.md`](gvm/spec/06-jvm-interop-and-jless.md)).
 
 ---
 

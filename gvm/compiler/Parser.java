@@ -31,7 +31,7 @@ public final class Parser {
             "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "->"
     );
 
-    private static final String SINGLE_CHARS = "+-*/%<>=!&|()[]{};,.:";
+    private static final String SINGLE_CHARS = "+-*/%<>=!&|^()[]{};,.:";
 
     public static List<Token> tokenize(String src) {
         List<Token> tokens = new ArrayList<>();
@@ -606,17 +606,57 @@ public final class Parser {
     }
 
     private Expr parseAnd() {
+        Expr left = parseBitOr();
+        while (match("&&")) left = new BinaryExpr("&&", left, parseBitOr(), left.line());
+        return left;
+    }
+
+    private Expr parseBitOr() {
+        Expr left = parseBitXor();
+        while (match("|")) left = new BinaryExpr("|", left, parseBitXor(), left.line());
+        return left;
+    }
+
+    private Expr parseBitXor() {
+        Expr left = parseBitAnd();
+        while (match("^")) left = new BinaryExpr("^", left, parseBitAnd(), left.line());
+        return left;
+    }
+
+    private Expr parseBitAnd() {
         Expr left = parseCmp();
-        while (match("&&")) left = new BinaryExpr("&&", left, parseCmp(), left.line());
+        while (match("&")) left = new BinaryExpr("&", left, parseCmp(), left.line());
         return left;
     }
 
     private Expr parseCmp() {
-        Expr left = parseAdd();
+        Expr left = parseShift();
         while (Set.of("==", "!=", "<", "<=", ">", ">=").contains(cur().kind())) {
+            // Do not treat `<<`, `>>`, `>>>` as relational `<` or `>`
+            if (cur().kind().equals("<") && peek(1).kind().equals("<")) break;
+            if (cur().kind().equals(">") && peek(1).kind().equals(">")) break;
             String op = cur().kind();
             pos++;
-            left = new BinaryExpr(op, left, parseAdd(), left.line());
+            left = new BinaryExpr(op, left, parseShift(), left.line());
+        }
+        return left;
+    }
+
+    private Expr parseShift() {
+        Expr left = parseAdd();
+        while (true) {
+            if (cur().kind().equals("<") && peek(1).kind().equals("<")) {
+                pos += 2;
+                left = new BinaryExpr("<<", left, parseAdd(), left.line());
+            } else if (cur().kind().equals(">") && peek(1).kind().equals(">") && peek(2).kind().equals(">")) {
+                pos += 3;
+                left = new BinaryExpr(">>>", left, parseAdd(), left.line());
+            } else if (cur().kind().equals(">") && peek(1).kind().equals(">")) {
+                pos += 2;
+                left = new BinaryExpr(">>", left, parseAdd(), left.line());
+            } else {
+                break;
+            }
         }
         return left;
     }
