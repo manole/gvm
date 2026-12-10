@@ -24,6 +24,7 @@ public final class Monomorphizer {
     private final Map<String, String> ownerOfSpecializedMethod = new LinkedHashMap<>();
     private final Deque<ClassDecl> classQueue = new ArrayDeque<>();
     private final Deque<MethodDecl> methodQueue = new ArrayDeque<>();
+    private final Map<TypeAst, TypeAst> emptyEnvNormCache = new HashMap<>();
 
     public static Program monomorphize(Program prog) {
         return new Monomorphizer().run(prog);
@@ -80,18 +81,25 @@ public final class Monomorphizer {
         }
 
         // Attach specialized static methods back onto their owning classes
-        List<ClassDecl> finalClasses = new ArrayList<>();
+        Map<String, List<MethodDecl>> methodsByOwner = new HashMap<>();
+        for (Map.Entry<String, MethodDecl> e : specializedMethods.entrySet()) {
+            String owner = ownerOfSpecializedMethod.get(e.getKey());
+            methodsByOwner.computeIfAbsent(owner, k -> new ArrayList<>()).add(e.getValue());
+        }
+        List<ClassDecl> finalClasses = new ArrayList<>(rewrittenConcrete.size() + specializedClasses.size());
         for (ClassDecl cd : rewrittenConcrete) {
-            List<MethodDecl> allMethods = new ArrayList<>(cd.methods());
-            for (Map.Entry<String, MethodDecl> e : specializedMethods.entrySet()) {
-                if (ownerOfSpecializedMethod.get(e.getKey()).equals(cd.name())) {
-                    allMethods.add(e.getValue());
-                }
+            List<MethodDecl> extra = methodsByOwner.get(cd.name());
+            if (extra == null) {
+                finalClasses.add(cd);
+            } else {
+                List<MethodDecl> allMethods = new ArrayList<>(cd.methods().size() + extra.size());
+                allMethods.addAll(cd.methods());
+                allMethods.addAll(extra);
+                finalClasses.add(new ClassDecl(
+                        cd.name(), cd.isRecord(), List.of(), cd.implementsList(),
+                        cd.fields(), cd.constructors(), allMethods, cd.line()
+                ));
             }
-            finalClasses.add(new ClassDecl(
-                    cd.name(), cd.isRecord(), List.of(), cd.implementsList(),
-                    cd.fields(), cd.constructors(), allMethods, cd.line()
-            ));
         }
         finalClasses.addAll(specializedClasses.values());
 
@@ -127,14 +135,25 @@ public final class Monomorphizer {
      */
     private TypeAst normalizeType(TypeAst t, Map<String, TypeAst> env) {
         if (t == null) return null;
+        if (env.isEmpty()) {
+            TypeAst cached = emptyEnvNormCache.get(t);
+            if (cached != null) return cached;
+        }
         if (env.containsKey(t.name())) {
             TypeAst bound = env.get(t.name());
             return normalizeType(bound, Map.of());
         }
-        List<TypeAst> normArgs = new ArrayList<>(t.typeArgs().size());
-        for (TypeAst a : t.typeArgs()) {
-            normArgs.add(normalizeType(a, env));
+        List<TypeAst> origArgs = t.typeArgs();
+        List<TypeAst> normArgs;
+        if (origArgs.isEmpty()) {
+            normArgs = List.of();
+        } else {
+            normArgs = new ArrayList<>(origArgs.size());
+            for (TypeAst a : origArgs) {
+                normArgs.add(normalizeType(a, env));
+            }
         }
+        TypeAst result;
         if (genericClasses.containsKey(t.name())) {
             ClassDecl tmpl = genericClasses.get(t.name());
             if (normArgs.size() != tmpl.typeParams().size()) {
@@ -142,9 +161,12 @@ public final class Monomorphizer {
             }
             String mangled = mangle(t.name(), normArgs);
             ensureClassSpecialized(tmpl, normArgs, mangled);
-            return new TypeAst(mangled, List.of(), t.isArray());
+            result = new TypeAst(mangled, List.of(), t.isArray());
+        } else {
+            result = new TypeAst(t.name(), normArgs, t.isArray());
         }
-        return new TypeAst(t.name(), normArgs, t.isArray());
+        if (env.isEmpty()) emptyEnvNormCache.put(t, result);
+        return result;
     }
 
     private void ensureClassSpecialized(ClassDecl tmpl, List<TypeAst> concreteArgs, String mangled) {

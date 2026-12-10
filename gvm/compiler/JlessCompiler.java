@@ -43,7 +43,7 @@ public final class JlessCompiler {
             Path stubsDir
     ) throws IOException {
         String src = Files.readString(sourcePath);
-        Module mod = Codegen.compile(src);
+        Module mod = Codegen.compile(src, false);
         String stem = stripExtension(sourcePath.getFileName().toString());
         String pkg = extractPackageName(src);
         String internalName;

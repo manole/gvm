@@ -163,29 +163,34 @@ public final class GvmScopeOptimizer {
 
     public static Stats optimizeDirectories(List<Path> dirs, boolean verbose) throws IOException {
         List<Path> classFiles = new ArrayList<>();
+        Map<String, Path> classPathByInternal = new HashMap<>();
         for (Path d : dirs) {
             if (!Files.exists(d)) continue;
             try (Stream<Path> walk = Files.walk(d)) {
                 walk.filter(Files::isRegularFile)
                         .filter(p -> p.getFileName().toString().endsWith(".class"))
                         .sorted()
-                        .forEach(classFiles::add);
+                        .forEach(p -> {
+                            classFiles.add(p);
+                            String rel = d.relativize(p).toString().replace('\\', '/');
+                            if (rel.endsWith(".class")) {
+                                classPathByInternal.putIfAbsent(rel.substring(0, rel.length() - 6), p);
+                            }
+                        });
             }
         }
 
         ClassHierarchyResolver resolver = ClassHierarchyResolver.ofResourceParsing(
                 internalName -> {
-                    for (Path d : dirs) {
-                        Path p = d.resolve(internalName + ".class");
-                        if (Files.isRegularFile(p)) {
-                            try {
-                                return Files.newInputStream(p);
-                            } catch (IOException ignored) {}
-                        }
+                    Path p = classPathByInternal.get(internalName);
+                    if (p != null) {
+                        try {
+                            return Files.newInputStream(p);
+                        } catch (IOException ignored) {}
                     }
                     return null;
                 }
-        ).orElse(ClassHierarchyResolver.defaultResolver());
+        ).orElse(ClassHierarchyResolver.defaultResolver()).cached();
 
         ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(resolver));
 

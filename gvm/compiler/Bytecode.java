@@ -2,7 +2,9 @@ package gvm.compiler;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -18,18 +20,25 @@ public final class Bytecode {
     }
 
     public record ValueType(TypeKind kind, int structIdx, TypeKind elemKind, int region) {
-        public static ValueType voidType() { return new ValueType(TypeKind.VOID, -1, null, -1); }
-        public static ValueType i32() { return new ValueType(TypeKind.I32, -1, null, -1); }
-        public static ValueType i64() { return new ValueType(TypeKind.I64, -1, null, -1); }
-        public static ValueType f64() { return new ValueType(TypeKind.F64, -1, null, -1); }
-        public static ValueType boolType() { return new ValueType(TypeKind.BOOL, -1, null, -1); }
+        private static final ValueType VOID_TYPE = new ValueType(TypeKind.VOID, -1, null, -1);
+        private static final ValueType I32_TYPE = new ValueType(TypeKind.I32, -1, null, -1);
+        private static final ValueType I64_TYPE = new ValueType(TypeKind.I64, -1, null, -1);
+        private static final ValueType F64_TYPE = new ValueType(TypeKind.F64, -1, null, -1);
+        private static final ValueType BOOL_TYPE = new ValueType(TypeKind.BOOL, -1, null, -1);
+        private static final ValueType STATIC_STR_TYPE = new ValueType(TypeKind.REF, -1, TypeKind.STR, -1);
+
+        public static ValueType voidType() { return VOID_TYPE; }
+        public static ValueType i32() { return I32_TYPE; }
+        public static ValueType i64() { return I64_TYPE; }
+        public static ValueType f64() { return F64_TYPE; }
+        public static ValueType boolType() { return BOOL_TYPE; }
         public static ValueType structVal(int sidx) { return new ValueType(TypeKind.STRUCT, sidx, null, -1); }
         public static ValueType refStruct(int region, int sidx) { return new ValueType(TypeKind.REF, sidx, TypeKind.STRUCT, region); }
         public static ValueType refUnion(int region, int uidx) { return new ValueType(TypeKind.REF, uidx, TypeKind.UNION, region); }
         public static ValueType refVecI64(int region) { return new ValueType(TypeKind.REF, -1, TypeKind.I64, region); }
         public static ValueType refVecF64(int region) { return new ValueType(TypeKind.REF, -1, TypeKind.F64, region); }
         public static ValueType refVecStruct(int region, int sidx) { return new ValueType(TypeKind.REF, sidx, TypeKind.VEC, region); }
-        public static ValueType refStr(int region) { return new ValueType(TypeKind.REF, -1, TypeKind.STR, region); }
+        public static ValueType refStr(int region) { return region == -1 ? STATIC_STR_TYPE : new ValueType(TypeKind.REF, -1, TypeKind.STR, region); }
         public static ValueType refMapI64(int region) { return new ValueType(TypeKind.REF, -1, TypeKind.MAP, region); }
 
         public boolean isRef() { return kind == TypeKind.REF; }
@@ -65,6 +74,7 @@ public final class Bytecode {
         public final String name;
         public final List<FieldDef> fields = new ArrayList<>();
         public int byteSize;
+        private Map<String, Integer> fieldIndexMap;
 
         public StructDef(String name) {
             this.name = name;
@@ -72,7 +82,10 @@ public final class Bytecode {
 
         public void computeLayout(List<StructDef> allStructs) {
             int off = 0;
-            for (FieldDef f : fields) {
+            Map<String, Integer> idxMap = new HashMap<>(fields.size() * 2);
+            for (int i = 0; i < fields.size(); i++) {
+                FieldDef f = fields.get(i);
+                idxMap.put(f.name, i);
                 f.offset = off;
                 if (f.vtype.kind() == TypeKind.STRUCT) {
                     StructDef child = allStructs.get(f.vtype.structIdx());
@@ -85,13 +98,19 @@ public final class Bytecode {
                 }
                 off += f.byteSize;
             }
+            this.fieldIndexMap = idxMap;
             this.byteSize = Math.max(off, SLOT_SIZE);
         }
 
         public int fieldIndex(String fname) {
-            for (int i = 0; i < fields.size(); i++) {
-                if (fields.get(i).name.equals(fname)) {
-                    return i;
+            if (fieldIndexMap != null) {
+                Integer idx = fieldIndexMap.get(fname);
+                if (idx != null) return idx;
+            } else {
+                for (int i = 0; i < fields.size(); i++) {
+                    if (fields.get(i).name.equals(fname)) {
+                        return i;
+                    }
                 }
             }
             throw new CompileException("Value class '" + name + "' has no field '" + fname + "'");
@@ -126,7 +145,7 @@ public final class Bytecode {
         ADD, SUB, MUL, DIV, MOD, NEG, BAND, BOR, BXOR, SHL, SHR, USHR, EQ, NEQ, LT, LE, GT, GE, NOT, AND, OR,
         FADD, FSUB, FMUL, FDIV, FNEG, FSQRT, FSIN, FCOS, FABS, FEQ, FNEQ, FLT, FLE, FGT, FGE, I64_TO_F64, F64_TO_I64,
         JMP, JMP_IF_FALSE, INVOKE, RET, RET_VOID,
-        MARK, RESET, ALLOC_STRUCT, GET_FIELD, SET_FIELD, GET_SUBSTRUCT_REF, COPY_STRUCT,
+        MARK, RESET, ALLOC_STRUCT, ALLOC_STRUCT_RAW, GET_FIELD, SET_FIELD, GET_SUBSTRUCT_REF, COPY_STRUCT,
         VEC_OPEN_I64, VEC_OPEN_F64, VEC_OPEN_STRUCT,
         VEC_RESUME_I64, VEC_RESUME_F64, VEC_RESUME_STRUCT,
         VEC_PUSH_I64, VEC_PUSH_F64, VEC_PUSH_STRUCT, VEC_EMPLACE_STRUCT, VEC_CLOSE,
@@ -138,6 +157,7 @@ public final class Bytecode {
     }
 
     public static final class Instruction {
+        private static final int[] EMPTY_REGIONS = new int[0];
         public final Op op;
         public long arg0;
         public int arg1;
@@ -147,7 +167,7 @@ public final class Bytecode {
             this.op = op;
             this.arg0 = arg0;
             this.arg1 = arg1;
-            this.regionMap = regionMap == null ? new int[0] : regionMap;
+            this.regionMap = (regionMap == null || regionMap.length == 0) ? EMPTY_REGIONS : regionMap;
         }
     }
 

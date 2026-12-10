@@ -82,15 +82,28 @@ public final class Parser {
             }
             if (Character.isDigit(ch)) {
                 int start = i;
-                while (i < n && (Character.isDigit(src.charAt(i)) || src.charAt(i) == '_')) i++;
+                boolean hasUnderscore = false;
+                while (i < n) {
+                    char d = src.charAt(i);
+                    if (d == '_') hasUnderscore = true;
+                    else if (d < '0' || d > '9') break;
+                    i++;
+                }
                 if (i + 1 < n && src.charAt(i) == '.' && Character.isDigit(src.charAt(i + 1))) {
                     i++;
-                    while (i < n && (Character.isDigit(src.charAt(i)) || src.charAt(i) == '_')) i++;
-                    String num = src.substring(start, i).replace("_", "");
+                    while (i < n) {
+                        char d = src.charAt(i);
+                        if (d == '_') hasUnderscore = true;
+                        else if (d < '0' || d > '9') break;
+                        i++;
+                    }
+                    String num = src.substring(start, i);
+                    if (hasUnderscore) num = num.replace("_", "");
                     if (i < n && (src.charAt(i) == 'd' || src.charAt(i) == 'D')) i++;
                     tokens.add(new Token("FLOAT", num, line));
                 } else {
-                    String num = src.substring(start, i).replace("_", "");
+                    String num = src.substring(start, i);
+                    if (hasUnderscore) num = num.replace("_", "");
                     if (i < n && (src.charAt(i) == 'L' || src.charAt(i) == 'l')) i++;
                     tokens.add(new Token("INT", num, line));
                 }
@@ -246,10 +259,43 @@ public final class Parser {
         return new Program(classes, interfaces);
     }
 
+    private static boolean isTypeStart(String kind) {
+        return switch (kind) {
+            case "void", "long", "int", "double", "boolean", "IDENT" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isSwitchCaseEnd(String kind) {
+        return switch (kind) {
+            case "case", "default", "}", "EOF" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isAssignOp(String kind) {
+        return kind.equals("=") || kind.equals("+=") || kind.equals("-=");
+    }
+
+    private static boolean isCmpOp(String kind) {
+        return switch (kind) {
+            case "==", "!=", "<", "<=", ">", ">=" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isMulOp(String kind) {
+        return kind.equals("*") || kind.equals("/") || kind.equals("%");
+    }
+
+    private static boolean isCastType(String kind) {
+        return kind.equals("double") || kind.equals("long") || kind.equals("int");
+    }
+
     private TypeAst parseType() {
         Token tok = cur();
         String name;
-        if (Set.of("void", "long", "int", "double", "boolean", "IDENT").contains(tok.kind())) {
+        if (isTypeStart(tok.kind())) {
             name = tok.value();
             pos++;
         } else {
@@ -278,7 +324,7 @@ public final class Parser {
     private TypeProbe tryParseTypeAhead() {
         int saved = pos;
         try {
-            if (!Set.of("void", "long", "int", "double", "boolean", "IDENT").contains(cur().kind())) {
+            if (!isTypeStart(cur().kind())) {
                 return null;
             }
             TypeAst t = parseType();
@@ -533,7 +579,7 @@ public final class Parser {
                     cbody.addAll(cur().kind().equals("{") ? parseBlock() : List.of(parseStmt()));
                 } else {
                     eat(":");
-                    while (!Set.of("case", "default", "}", "EOF").contains(cur().kind())) {
+                    while (!isSwitchCaseEnd(cur().kind())) {
                         cbody.add(parseStmt());
                     }
                 }
@@ -544,7 +590,7 @@ public final class Parser {
                     cbody.addAll(cur().kind().equals("{") ? parseBlock() : List.of(parseStmt()));
                 } else {
                     eat(":");
-                    while (!Set.of("case", "default", "}", "EOF").contains(cur().kind())) {
+                    while (!isSwitchCaseEnd(cur().kind())) {
                         cbody.add(parseStmt());
                     }
                 }
@@ -584,12 +630,12 @@ public final class Parser {
         pos = saved;
 
         Expr target = parseExpr();
-        if (Set.of("=", "+=", "-=").contains(cur().kind())) {
+        if (isAssignOp(cur().kind())) {
             String op = cur().kind();
             pos++;
             return new AssignStmt(target, op, parseExpr(), tok.line());
         }
-        if (Set.of("++", "--").contains(cur().kind())) {
+        if (cur().kind().equals("++") || cur().kind().equals("--")) {
             String op = cur().kind();
             pos++;
             return new IncDecStmt(target, op, tok.line());
@@ -631,7 +677,7 @@ public final class Parser {
 
     private Expr parseCmp() {
         Expr left = parseShift();
-        while (Set.of("==", "!=", "<", "<=", ">", ">=").contains(cur().kind())) {
+        while (isCmpOp(cur().kind())) {
             // Do not treat `<<`, `>>`, `>>>` as relational `<` or `>`
             if (cur().kind().equals("<") && peek(1).kind().equals("<")) break;
             if (cur().kind().equals(">") && peek(1).kind().equals(">")) break;
@@ -673,7 +719,7 @@ public final class Parser {
 
     private Expr parseMul() {
         Expr left = parseUnary();
-        while (Set.of("*", "/", "%").contains(cur().kind())) {
+        while (isMulOp(cur().kind())) {
             String op = cur().kind();
             pos++;
             left = new BinaryExpr(op, left, parseUnary(), left.line());
@@ -688,7 +734,7 @@ public final class Parser {
             return new UnaryExpr(tok.kind(), parseUnary(), tok.line());
         }
         if (tok.kind().equals("(")
-                && Set.of("double", "long", "int").contains(peek(1).kind())
+                && isCastType(peek(1).kind())
                 && peek(2).kind().equals(")")) {
             String targetType = peek(1).value();
             pos += 3;

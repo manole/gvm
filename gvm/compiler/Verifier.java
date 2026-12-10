@@ -18,6 +18,14 @@ public final class Verifier {
 
     public record OpenVec(TypeKind elemKind, int structIdx) {}
 
+    private static final AbstractVal VAL_I32 = new AbstractVal(ValueType.i32(), 0);
+    private static final AbstractVal VAL_I64 = new AbstractVal(ValueType.i64(), 0);
+    private static final AbstractVal VAL_F64 = new AbstractVal(ValueType.f64(), 0);
+    private static final AbstractVal VAL_BOOL = new AbstractVal(ValueType.boolType(), 0);
+    private static final AbstractVal VAL_STR_STATIC = new AbstractVal(ValueType.refStr(-1), 0);
+    private static final OpenVec OPEN_VEC_I64 = new OpenVec(TypeKind.I64, -1);
+    private static final OpenVec OPEN_VEC_F64 = new OpenVec(TypeKind.F64, -1);
+
     public static final class FrameState {
         public final List<AbstractVal> stack;
         public final List<AbstractVal> locals; // nullable entries
@@ -33,6 +41,7 @@ public final class Verifier {
 
         @Override
         public boolean equals(Object o) {
+            if (this == o) return true;
             if (!(o instanceof FrameState other)) return false;
             return stack.equals(other.stack)
                     && locals.equals(other.locals)
@@ -46,22 +55,56 @@ public final class Verifier {
         }
     }
 
-    private record Transition(int targetPc, FrameState state) {}
-
     public static void verifyModule(Module module) {
+        verifyModuleAndGetStates(module);
+    }
+
+    public static List<FrameState[]> verifyModuleAndGetStates(Module module) {
         if (module.functions.isEmpty()) {
             throw new VerificationException("Module has no functions");
         }
         if (module.entryFunc < 0 || module.entryFunc >= module.functions.size()) {
             throw new VerificationException("Invalid entry function index " + module.entryFunc);
         }
+        boolean[][] mutRegionsCache = new boolean[module.functions.size()][];
+        List<FrameState[]> allStates = new ArrayList<>(module.functions.size());
         for (FunctionDef fn : module.functions) {
-            analyzeFunction(module, fn);
+            allStates.add(analyzeFunctionArray(module, fn, mutRegionsCache));
         }
+        return allStates;
     }
 
     public static Map<Integer, FrameState> analyzeFunction(Module module, FunctionDef fn) {
-        if (fn.code.isEmpty()) {
+        FrameState[] arr = analyzeFunctionArray(module, fn, new boolean[module.functions.size()][]);
+        Map<Integer, FrameState> map = new HashMap<>(arr.length * 2);
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i] != null) map.put(i, arr[i]);
+        }
+        return map;
+    }
+
+    public static FrameState[] analyzeFunctionArray(Module module, FunctionDef fn) {
+        return analyzeFunctionArray(module, fn, new boolean[module.functions.size()][]);
+    }
+
+    private static boolean[] getCalleeMutRegions(Module module, int calleeIdx, boolean[][] cache) {
+        boolean[] mut = cache[calleeIdx];
+        if (mut != null) return mut;
+        FunctionDef callee = module.functions.get(calleeIdx);
+        mut = new boolean[callee.numRegions];
+        for (Instruction cins : callee.code) {
+            if (ALLOC_OPS.contains(cins.op)) {
+                int r = (int) cins.arg0;
+                if (r >= 0 && r < mut.length) mut[r] = true;
+            }
+        }
+        cache[calleeIdx] = mut;
+        return mut;
+    }
+
+    static FrameState[] analyzeFunctionArray(Module module, FunctionDef fn, boolean[][] mutRegionsCache) {
+        int nCode = fn.code.size();
+        if (nCode == 0) {
             throw new VerificationException(fn.name + ": empty function body");
         }
         if (fn.localTypes.size() < fn.paramTypes.size()) {
@@ -84,29 +127,106 @@ public final class Verifier {
                 new OpenVec[fn.numRegions]
         );
 
-        Map<Integer, FrameState> states = new HashMap<>();
-        ArrayDeque<Integer> worklist = new ArrayDeque<>();
-        states.put(0, start);
-        worklist.add(0);
+        FrameState[] states = new FrameState[nCode];
+        int[] queue = new int[Math.max(16, nCode)];
+        boolean[] inQueue = new boolean[nCode];
+        int qHead = 0, qTail = 0, qSize = 0;
+        states[0] = start;
+        queue[qTail++] = 0;
+        inQueue[0] = true;
+        qSize = 1;
 
-        while (!worklist.isEmpty()) {
-            int pc = worklist.removeFirst();
-            FrameState st = states.get(pc);
+        while (qSize > 0) {
+            int pc = queue[qHead];
+            if (++qHead == queue.length) qHead = 0;
+            qSize--;
+            inQueue[pc] = false;
+
+            FrameState st = states[pc];
             Instruction ins = fn.code.get(pc);
-            List<Transition> nexts = step(module, fn, pc, ins, st);
-            for (Transition tr : nexts) {
-                if (tr.targetPc < 0 || tr.targetPc >= fn.code.size()) {
-                    throw new VerificationException(fn.name + "@" + pc + ": jump target " + tr.targetPc + " out of bounds");
+            FrameState nextSt = step(module, fn, pc, ins, st, mutRegionsCache);
+            if (nextSt == null) continue; // RET / RET_VOID
+
+            if (ins.op == Op.JMP) {
+                int target = (int) ins.arg0;
+                if (target < 0 || target >= nCode) {
+                    throw new VerificationException(fn.name + "@" + pc + ": jump target " + target + " out of bounds");
                 }
-                FrameState prev = states.get(tr.targetPc);
+                FrameState prev = states[target];
                 if (prev == null) {
-                    states.put(tr.targetPc, tr.state);
-                    worklist.add(tr.targetPc);
+                    states[target] = nextSt;
+                    if (!inQueue[target]) {
+                        queue[qTail] = target;
+                        if (++qTail == queue.length) qTail = 0;
+                        qSize++;
+                        inQueue[target] = true;
+                    }
                 } else {
-                    FrameState merged = mergeStates(fn.name, tr.targetPc, prev, tr.state);
+                    FrameState merged = mergeStates(fn.name, target, prev, nextSt);
                     if (merged != null) {
-                        states.put(tr.targetPc, merged);
-                        worklist.add(tr.targetPc);
+                        states[target] = merged;
+                        if (!inQueue[target]) {
+                            queue[qTail] = target;
+                            if (++qTail == queue.length) qTail = 0;
+                            qSize++;
+                            inQueue[target] = true;
+                        }
+                    }
+                }
+            } else if (ins.op == Op.JMP_IF_FALSE) {
+                int t1 = pc + 1;
+                int t2 = (int) ins.arg0;
+                for (int k = 0; k < 2; k++) {
+                    int target = (k == 0) ? t1 : t2;
+                    if (target < 0 || target >= nCode) {
+                        throw new VerificationException(fn.name + "@" + pc + ": jump target " + target + " out of bounds");
+                    }
+                    FrameState prev = states[target];
+                    if (prev == null) {
+                        states[target] = nextSt;
+                        if (!inQueue[target]) {
+                            queue[qTail] = target;
+                            if (++qTail == queue.length) qTail = 0;
+                            qSize++;
+                            inQueue[target] = true;
+                        }
+                    } else {
+                        FrameState merged = mergeStates(fn.name, target, prev, nextSt);
+                        if (merged != null) {
+                            states[target] = merged;
+                            if (!inQueue[target]) {
+                                queue[qTail] = target;
+                                if (++qTail == queue.length) qTail = 0;
+                                qSize++;
+                                inQueue[target] = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                int target = pc + 1;
+                if (target < 0 || target >= nCode) {
+                    throw new VerificationException(fn.name + "@" + pc + ": jump target " + target + " out of bounds");
+                }
+                FrameState prev = states[target];
+                if (prev == null) {
+                    states[target] = nextSt;
+                    if (!inQueue[target]) {
+                        queue[qTail] = target;
+                        if (++qTail == queue.length) qTail = 0;
+                        qSize++;
+                        inQueue[target] = true;
+                    }
+                } else {
+                    FrameState merged = mergeStates(fn.name, target, prev, nextSt);
+                    if (merged != null) {
+                        states[target] = merged;
+                        if (!inQueue[target]) {
+                            queue[qTail] = target;
+                            if (++qTail == queue.length) qTail = 0;
+                            qSize++;
+                            inQueue[target] = true;
+                        }
                     }
                 }
             }
@@ -143,41 +263,71 @@ public final class Verifier {
     }
 
     private static FrameState mergeStates(String fnName, int pc, FrameState a, FrameState b) {
-        if (!Arrays.equals(a.markDepths, b.markDepths)) {
+        if (a == b) return null;
+        if (a.markDepths != b.markDepths && !Arrays.equals(a.markDepths, b.markDepths)) {
             throw new VerificationException(fnName + "@" + pc + ": mismatched MARK depths at join");
         }
-        if (!Arrays.equals(a.openVecs, b.openVecs)) {
+        if (a.openVecs != b.openVecs && !Arrays.equals(a.openVecs, b.openVecs)) {
             throw new VerificationException(fnName + "@" + pc + ": mismatched open VEC states at join");
         }
-        if (a.stack.size() != b.stack.size()) {
+        int stackLen = a.stack.size();
+        if (stackLen != b.stack.size()) {
             throw new VerificationException(fnName + "@" + pc + ": mismatched stack heights at join");
         }
 
-        List<AbstractVal> newStack = new ArrayList<>(a.stack.size());
-        for (int i = 0; i < a.stack.size(); i++) {
-            AbstractVal va = a.stack.get(i);
-            AbstractVal vb = b.stack.get(i);
-            ValueType mt = mergeVType(va.vtype(), vb.vtype());
-            if (mt == null) {
-                throw new VerificationException(fnName + "@" + pc + ": mismatched stack types at join");
-            }
-            newStack.add(new AbstractVal(mt, Math.max(va.markDepth(), vb.markDepth())));
-        }
-
-        List<AbstractVal> newLocals = new ArrayList<>(a.locals.size());
-        for (int i = 0; i < a.locals.size(); i++) {
-            AbstractVal la = a.locals.get(i);
-            AbstractVal lb = b.locals.get(i);
-            if (la == null || lb == null) {
-                newLocals.add(null);
-            } else {
-                ValueType mt = mergeVType(la.vtype(), lb.vtype());
-                newLocals.add(mt == null ? null : new AbstractVal(mt, Math.max(la.markDepth(), lb.markDepth())));
+        List<AbstractVal> newStack = null;
+        if (a.stack != b.stack) {
+            for (int i = 0; i < stackLen; i++) {
+                AbstractVal va = a.stack.get(i);
+                AbstractVal vb = b.stack.get(i);
+                if (va == vb) continue;
+                ValueType mt = mergeVType(va.vtype(), vb.vtype());
+                if (mt == null) {
+                    throw new VerificationException(fnName + "@" + pc + ": mismatched stack types at join");
+                }
+                int md = Math.max(va.markDepth(), vb.markDepth());
+                if (md != va.markDepth() || !mt.equals(va.vtype())) {
+                    if (newStack == null) {
+                        newStack = new ArrayList<>(a.stack);
+                    }
+                    newStack.set(i, new AbstractVal(mt, md));
+                }
             }
         }
 
-        FrameState merged = new FrameState(newStack, newLocals, a.markDepths.clone(), a.openVecs.clone());
-        return merged.equals(a) ? null : merged;
+        List<AbstractVal> newLocals = null;
+        if (a.locals != b.locals) {
+            int locLen = a.locals.size();
+            for (int i = 0; i < locLen; i++) {
+                AbstractVal la = a.locals.get(i);
+                AbstractVal lb = b.locals.get(i);
+                if (la == lb || la == null) continue;
+                if (lb == null) {
+                    if (newLocals == null) newLocals = new ArrayList<>(a.locals);
+                    newLocals.set(i, null);
+                } else {
+                    ValueType mt = mergeVType(la.vtype(), lb.vtype());
+                    if (mt == null) {
+                        if (newLocals == null) newLocals = new ArrayList<>(a.locals);
+                        newLocals.set(i, null);
+                    } else {
+                        int md = Math.max(la.markDepth(), lb.markDepth());
+                        if (md != la.markDepth() || !mt.equals(la.vtype())) {
+                            if (newLocals == null) newLocals = new ArrayList<>(a.locals);
+                            newLocals.set(i, new AbstractVal(mt, md));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (newStack == null && newLocals == null) return null;
+        return new FrameState(
+                newStack != null ? newStack : a.stack,
+                newLocals != null ? newLocals : a.locals,
+                a.markDepths,
+                a.openVecs
+        );
     }
 
     private static AbstractVal pop(List<AbstractVal> stack, String fnName, int pc) {
@@ -194,23 +344,29 @@ public final class Verifier {
     }
 
     private static final EnumSet<Op> ALLOC_OPS = EnumSet.of(
-            Op.MARK, Op.RESET, Op.ALLOC_STRUCT, Op.VEC_OPEN_I64, Op.VEC_OPEN_F64,
+            Op.MARK, Op.RESET, Op.ALLOC_STRUCT, Op.ALLOC_STRUCT_RAW, Op.VEC_OPEN_I64, Op.VEC_OPEN_F64,
             Op.VEC_OPEN_STRUCT, Op.VEC_RESUME_I64, Op.VEC_RESUME_F64, Op.VEC_RESUME_STRUCT,
             Op.STR_CONCAT, Op.MAP_NEW, Op.UNION_PACK
     );
 
-    private static List<Transition> step(Module module, FunctionDef fn, int pc, Instruction ins, FrameState st) {
-        List<AbstractVal> stack = new ArrayList<>(st.stack);
-        List<AbstractVal> locs = new ArrayList<>(st.locals);
-        int[] marks = st.markDepths.clone();
-        OpenVec[] vecs = st.openVecs.clone();
+    private static FrameState step(
+            Module module, FunctionDef fn, int pc, Instruction ins, FrameState st, boolean[][] mutRegionsCache
+    ) {
         Op op = ins.op;
+        if (op == Op.JMP) {
+            return st;
+        }
+        List<AbstractVal> stack = new ArrayList<>(st.stack.size() + 2);
+        stack.addAll(st.stack);
+        List<AbstractVal> locs = st.locals;
+        int[] marks = st.markDepths;
+        OpenVec[] vecs = st.openVecs;
 
         switch (op) {
-            case PUSH_I32 -> stack.add(new AbstractVal(ValueType.i32(), 0));
-            case PUSH_I64 -> stack.add(new AbstractVal(ValueType.i64(), 0));
-            case PUSH_F64 -> stack.add(new AbstractVal(ValueType.f64(), 0));
-            case PUSH_BOOL -> stack.add(new AbstractVal(ValueType.boolType(), 0));
+            case PUSH_I32 -> stack.add(VAL_I32);
+            case PUSH_I64 -> stack.add(VAL_I64);
+            case PUSH_F64 -> stack.add(VAL_F64);
+            case PUSH_BOOL -> stack.add(VAL_BOOL);
             case POP -> pop(stack, fn.name, pc);
             case DUP -> {
                 AbstractVal v = pop(stack, fn.name, pc);
@@ -237,46 +393,49 @@ public final class Verifier {
                 if (!typesCompatible(v.vtype(), fn.localTypes.get(idx))) {
                     throw new VerificationException(fn.name + "@" + pc + ": local " + idx + " type mismatch");
                 }
-                locs.set(idx, v);
+                if (!v.equals(locs.get(idx))) {
+                    locs = new ArrayList<>(locs);
+                    locs.set(idx, v);
+                }
             }
             case I32_ADD, I32_SUB, I32_MUL, I32_DIV, I32_MOD, I32_BAND, I32_BOR, I32_BXOR, I32_SHL, I32_SHR, I32_USHR -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i32(), 0));
+                stack.add(VAL_I32);
             }
             case I32_NEG -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i32(), 0));
+                stack.add(VAL_I32);
             }
             case I32_EQ, I32_NEQ, I32_LT, I32_LE, I32_GT, I32_GE -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.boolType(), 0));
+                stack.add(VAL_BOOL);
             }
             case I32_TO_I64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case I64_TO_I32 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i32(), 0));
+                stack.add(VAL_I32);
             }
             case I32_TO_F64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I32, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.f64(), 0));
+                stack.add(VAL_F64);
             }
             case F64_TO_I32 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i32(), 0));
+                stack.add(VAL_I32);
             }
             case ADD, SUB, MUL, DIV, MOD, BAND, BOR, BXOR, SHL, SHR, USHR -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case NEG -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case EQ, NEQ -> {
                 AbstractVal b = pop(stack, fn.name, pc);
@@ -285,51 +444,46 @@ public final class Verifier {
                         || (a.vtype().kind() != TypeKind.I64 && a.vtype().kind() != TypeKind.BOOL)) {
                     throw new VerificationException(fn.name + "@" + pc + ": invalid EQ/NEQ operands");
                 }
-                stack.add(new AbstractVal(ValueType.boolType(), 0));
+                stack.add(VAL_BOOL);
             }
             case LT, LE, GT, GE -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.boolType(), 0));
+                stack.add(VAL_BOOL);
             }
             case NOT -> {
                 expect(pop(stack, fn.name, pc), TypeKind.BOOL, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.boolType(), 0));
+                stack.add(VAL_BOOL);
             }
             case AND, OR -> {
                 expect(pop(stack, fn.name, pc), TypeKind.BOOL, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.BOOL, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.boolType(), 0));
+                stack.add(VAL_BOOL);
             }
             case FADD, FSUB, FMUL, FDIV -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.f64(), 0));
+                stack.add(VAL_F64);
             }
             case FNEG, FSQRT, FSIN, FCOS, FABS -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.f64(), 0));
+                stack.add(VAL_F64);
             }
             case FEQ, FNEQ, FLT, FLE, FGT, FGE -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.boolType(), 0));
+                stack.add(VAL_BOOL);
             }
             case I64_TO_F64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.f64(), 0));
+                stack.add(VAL_F64);
             }
             case F64_TO_I64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
-                stack.add(new AbstractVal(ValueType.i64(), 0));
-            }
-            case JMP -> {
-                return List.of(new Transition((int) ins.arg0, new FrameState(stack, locs, marks, vecs)));
+                stack.add(VAL_I64);
             }
             case JMP_IF_FALSE -> {
                 expect(pop(stack, fn.name, pc), TypeKind.BOOL, fn.name, pc);
-                FrameState s = new FrameState(stack, locs, marks, vecs);
-                return List.of(new Transition(pc + 1, s), new Transition((int) ins.arg0, s));
             }
             case MARK -> {
                 int r = (int) ins.arg0;
@@ -337,6 +491,7 @@ public final class Verifier {
                 if (vecs[r] != null) {
                     throw new VerificationException(fn.name + "@" + pc + ": cannot MARK r" + r + " while vec is open");
                 }
+                marks = marks.clone();
                 marks[r]++;
             }
             case RESET -> {
@@ -348,6 +503,7 @@ public final class Verifier {
                 if (vecs[r] != null) {
                     throw new VerificationException(fn.name + "@" + pc + ": cannot RESET r" + r + " while vec is open");
                 }
+                marks = marks.clone();
                 marks[r]--;
                 int newDepth = marks[r];
                 for (AbstractVal sv : stack) {
@@ -355,14 +511,19 @@ public final class Verifier {
                         throw new VerificationException(fn.name + "@" + pc + ": RESET r" + r + " invalidates live reference on operand stack");
                     }
                 }
+                boolean copiedLocs = false;
                 for (int i = 0; i < locs.size(); i++) {
                     AbstractVal lv = locs.get(i);
                     if (lv != null && lv.vtype().isRef() && lv.vtype().region() == r && lv.markDepth() > newDepth) {
+                        if (!copiedLocs) {
+                            locs = new ArrayList<>(locs);
+                            copiedLocs = true;
+                        }
                         locs.set(i, null);
                     }
                 }
             }
-            case ALLOC_STRUCT -> {
+            case ALLOC_STRUCT, ALLOC_STRUCT_RAW -> {
                 int r = (int) ins.arg0;
                 int sidx = ins.arg1;
                 checkRegion(fn, r, pc);
@@ -426,14 +587,16 @@ public final class Verifier {
                 int r = (int) ins.arg0;
                 checkRegion(fn, r, pc);
                 if (vecs[r] != null) throw new VerificationException(fn.name + "@" + pc + ": vec already open on r" + r);
-                vecs[r] = new OpenVec(TypeKind.I64, -1);
+                vecs = vecs.clone();
+                vecs[r] = OPEN_VEC_I64;
                 stack.add(new AbstractVal(ValueType.refVecI64(r), marks[r]));
             }
             case VEC_OPEN_F64 -> {
                 int r = (int) ins.arg0;
                 checkRegion(fn, r, pc);
                 if (vecs[r] != null) throw new VerificationException(fn.name + "@" + pc + ": vec already open on r" + r);
-                vecs[r] = new OpenVec(TypeKind.F64, -1);
+                vecs = vecs.clone();
+                vecs[r] = OPEN_VEC_F64;
                 stack.add(new AbstractVal(ValueType.refVecF64(r), marks[r]));
             }
             case VEC_OPEN_STRUCT -> {
@@ -441,6 +604,7 @@ public final class Verifier {
                 int sidx = ins.arg1;
                 checkRegion(fn, r, pc);
                 if (vecs[r] != null) throw new VerificationException(fn.name + "@" + pc + ": vec already open on r" + r);
+                vecs = vecs.clone();
                 vecs[r] = new OpenVec(TypeKind.STRUCT, sidx);
                 stack.add(new AbstractVal(ValueType.refVecStruct(r, sidx), marks[r]));
             }
@@ -452,7 +616,8 @@ public final class Verifier {
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.I64 || ref.vtype().region() != r) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_RESUME_I64 requires ref<r" + r + ", vec<i64>>");
                 }
-                vecs[r] = new OpenVec(TypeKind.I64, -1);
+                vecs = vecs.clone();
+                vecs[r] = OPEN_VEC_I64;
             }
             case VEC_RESUME_F64 -> {
                 int r = (int) ins.arg0;
@@ -462,7 +627,8 @@ public final class Verifier {
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.F64 || ref.vtype().region() != r) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_RESUME_F64 requires ref<r" + r + ", vec<f64>>");
                 }
-                vecs[r] = new OpenVec(TypeKind.F64, -1);
+                vecs = vecs.clone();
+                vecs[r] = OPEN_VEC_F64;
             }
             case VEC_RESUME_STRUCT -> {
                 int r = (int) ins.arg0;
@@ -473,12 +639,13 @@ public final class Verifier {
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.VEC || ref.vtype().structIdx() != sidx || ref.vtype().region() != r) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_RESUME_STRUCT requires ref<r" + r + ", vec<struct#" + sidx + ">>");
                 }
+                vecs = vecs.clone();
                 vecs[r] = new OpenVec(TypeKind.STRUCT, sidx);
             }
             case VEC_PUSH_I64 -> {
                 int r = (int) ins.arg0;
                 checkRegion(fn, r, pc);
-                if (!new OpenVec(TypeKind.I64, -1).equals(vecs[r])) {
+                if (!OPEN_VEC_I64.equals(vecs[r])) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_PUSH_I64 without open vec<i64>");
                 }
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
@@ -486,7 +653,7 @@ public final class Verifier {
             case VEC_PUSH_F64 -> {
                 int r = (int) ins.arg0;
                 checkRegion(fn, r, pc);
-                if (!new OpenVec(TypeKind.F64, -1).equals(vecs[r])) {
+                if (!OPEN_VEC_F64.equals(vecs[r])) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_PUSH_F64 without open vec<f64>");
                 }
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
@@ -495,7 +662,8 @@ public final class Verifier {
                 int r = (int) ins.arg0;
                 int sidx = ins.arg1;
                 checkRegion(fn, r, pc);
-                if (!new OpenVec(TypeKind.STRUCT, sidx).equals(vecs[r])) {
+                OpenVec ov = vecs[r];
+                if (ov == null || ov.elemKind() != TypeKind.STRUCT || ov.structIdx() != sidx) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_PUSH_STRUCT without matching open vec");
                 }
                 AbstractVal v = pop(stack, fn.name, pc);
@@ -507,7 +675,8 @@ public final class Verifier {
                 int r = (int) ins.arg0;
                 int sidx = ins.arg1;
                 checkRegion(fn, r, pc);
-                if (!new OpenVec(TypeKind.STRUCT, sidx).equals(vecs[r])) {
+                OpenVec ov = vecs[r];
+                if (ov == null || ov.elemKind() != TypeKind.STRUCT || ov.structIdx() != sidx) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_EMPLACE_STRUCT without matching open vec");
                 }
                 stack.add(new AbstractVal(ValueType.refStruct(r, sidx), marks[r]));
@@ -516,12 +685,13 @@ public final class Verifier {
                 int r = (int) ins.arg0;
                 checkRegion(fn, r, pc);
                 if (vecs[r] == null) throw new VerificationException(fn.name + "@" + pc + ": VEC_CLOSE with no open vec");
+                vecs = vecs.clone();
                 vecs[r] = null;
             }
             case VEC_LEN -> {
                 AbstractVal ref = pop(stack, fn.name, pc);
                 if (!ref.vtype().isRefVec()) throw new VerificationException(fn.name + "@" + pc + ": VEC_LEN requires vec ref");
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case VEC_GET_I64 -> {
                 AbstractVal idx = pop(stack, fn.name, pc);
@@ -532,7 +702,7 @@ public final class Verifier {
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.I64) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_I64 requires vec<i64>");
                 }
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case VEC_SET_I64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
@@ -554,7 +724,7 @@ public final class Verifier {
                 if (!ref.vtype().isRef() || ref.vtype().elemKind() != TypeKind.F64) {
                     throw new VerificationException(fn.name + "@" + pc + ": VEC_GET_F64 requires vec<f64>");
                 }
-                stack.add(new AbstractVal(ValueType.f64(), 0));
+                stack.add(VAL_F64);
             }
             case VEC_SET_F64 -> {
                 expect(pop(stack, fn.name, pc), TypeKind.F64, fn.name, pc);
@@ -583,7 +753,7 @@ public final class Verifier {
                 if (ins.arg0 < 0 || ins.arg0 >= module.stringPool.size()) {
                     throw new VerificationException(fn.name + "@" + pc + ": invalid string pool index");
                 }
-                stack.add(new AbstractVal(ValueType.refStr(-1), 0));
+                stack.add(VAL_STR_STATIC);
             }
             case STR_CONCAT -> {
                 int r = (int) ins.arg0;
@@ -600,7 +770,7 @@ public final class Verifier {
                 if (!pop(stack, fn.name, pc).vtype().isRefStr()) {
                     throw new VerificationException(fn.name + "@" + pc + ": STR_LEN requires str ref");
                 }
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case STR_EQ -> {
                 AbstractVal b = pop(stack, fn.name, pc);
@@ -608,7 +778,7 @@ public final class Verifier {
                 if (!a.vtype().isRefStr() || !b.vtype().isRefStr()) {
                     throw new VerificationException(fn.name + "@" + pc + ": STR_EQ requires two str refs");
                 }
-                stack.add(new AbstractVal(ValueType.boolType(), 0));
+                stack.add(VAL_BOOL);
             }
             case MAP_NEW -> {
                 int r = (int) ins.arg0;
@@ -628,13 +798,13 @@ public final class Verifier {
                 if (!pop(stack, fn.name, pc).vtype().isRefMap()) {
                     throw new VerificationException(fn.name + "@" + pc + ": MAP_GET requires map ref");
                 }
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case MAP_LEN -> {
                 if (!pop(stack, fn.name, pc).vtype().isRefMap()) {
                     throw new VerificationException(fn.name + "@" + pc + ": MAP_LEN requires map ref");
                 }
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case MAP_DELETE -> {
                 expect(pop(stack, fn.name, pc), TypeKind.I64, fn.name, pc);
@@ -660,7 +830,7 @@ public final class Verifier {
                 if (!pop(stack, fn.name, pc).vtype().isRefUnion()) {
                     throw new VerificationException(fn.name + "@" + pc + ": UNION_TAG requires union ref");
                 }
-                stack.add(new AbstractVal(ValueType.i64(), 0));
+                stack.add(VAL_I64);
             }
             case UNION_UNPACK -> {
                 int sidx = (int) ins.arg0;
@@ -671,38 +841,37 @@ public final class Verifier {
                 stack.add(new AbstractVal(ValueType.refStruct(u.vtype().region(), sidx), u.markDepth()));
             }
             case INVOKE -> {
-                FunctionDef callee = module.functions.get((int) ins.arg0);
+                int calleeIdx = (int) ins.arg0;
+                FunctionDef callee = module.functions.get(calleeIdx);
                 if (ins.regionMap.length != callee.numRegions) {
                     throw new VerificationException(fn.name + "@" + pc + ": INVOKE region map length mismatch");
                 }
-                Set<Integer> calleeMut = new HashSet<>();
-                for (Instruction cins : callee.code) {
-                    if (ALLOC_OPS.contains(cins.op)) {
-                        calleeMut.add((int) cins.arg0);
-                    }
-                }
+                boolean[] calleeMut = getCalleeMutRegions(module, calleeIdx, mutRegionsCache);
                 for (int cr = 0; cr < ins.regionMap.length; cr++) {
                     int callerR = ins.regionMap[cr];
                     checkRegion(fn, callerR, pc);
-                    if (vecs[callerR] != null && calleeMut.contains(cr)) {
+                    if (vecs[callerR] != null && calleeMut[cr]) {
                         throw new VerificationException(
                                 fn.name + "@" + pc + ": cannot pass region r" + callerR + " with open vec to " + callee.name
                         );
                     }
                 }
-                List<AbstractVal> args = new ArrayList<>(callee.paramTypes.size());
-                for (int i = 0; i < callee.paramTypes.size(); i++) {
-                    args.add(pop(stack, fn.name, pc));
+                int nArgs = callee.paramTypes.size();
+                if (stack.size() < nArgs) {
+                    throw new VerificationException(fn.name + "@" + pc + ": operand stack underflow");
                 }
-                Collections.reverse(args);
-                for (int i = 0; i < callee.paramTypes.size(); i++) {
+                int argBase = stack.size() - nArgs;
+                for (int i = 0; i < nArgs; i++) {
                     ValueType expected = callee.paramTypes.get(i);
                     ValueType remapped = (expected.isRef() && expected.region() >= 0)
                             ? expected.withRegion(ins.regionMap[expected.region()])
                             : expected;
-                    if (!typesCompatible(args.get(i).vtype(), remapped)) {
+                    if (!typesCompatible(stack.get(argBase + i).vtype(), remapped)) {
                         throw new VerificationException(fn.name + "@" + pc + ": INVOKE " + callee.name + " arg " + i + " mismatch");
                     }
+                }
+                for (int i = 0; i < nArgs; i++) {
+                    stack.remove(stack.size() - 1);
                 }
                 for (ValueType rt : callee.returnTypes) {
                     if (rt.isRef() && rt.region() >= 0) {
@@ -735,16 +904,16 @@ public final class Verifier {
                 for (OpenVec ov : vecs) {
                     if (ov != null) throw new VerificationException(fn.name + "@" + pc + ": RET with open VECs");
                 }
-                if (fn.returnTypes.isEmpty()) {
+                int nRets = fn.returnTypes.size();
+                if (nRets == 0) {
                     throw new VerificationException(fn.name + "@" + pc + ": RET in void function");
                 }
-                List<AbstractVal> vals = new ArrayList<>(fn.returnTypes.size());
-                for (int i = 0; i < fn.returnTypes.size(); i++) {
-                    vals.add(pop(stack, fn.name, pc));
+                if (stack.size() < nRets) {
+                    throw new VerificationException(fn.name + "@" + pc + ": operand stack underflow");
                 }
-                Collections.reverse(vals);
-                for (int i = 0; i < vals.size(); i++) {
-                    AbstractVal val = vals.get(i);
+                int retBase = stack.size() - nRets;
+                for (int i = 0; i < nRets; i++) {
+                    AbstractVal val = stack.get(retBase + i);
                     if (!typesCompatible(val.vtype(), fn.returnTypes.get(i))) {
                         throw new VerificationException(fn.name + "@" + pc + ": RET type mismatch");
                     }
@@ -752,7 +921,7 @@ public final class Verifier {
                         throw new VerificationException(fn.name + "@" + pc + ": dangling return reference from marked scope");
                     }
                 }
-                return List.of();
+                return null;
             }
             case RET_VOID -> {
                 for (int m : marks) {
@@ -764,9 +933,9 @@ public final class Verifier {
                 if (!fn.returnTypes.isEmpty()) {
                     throw new VerificationException(fn.name + "@" + pc + ": RET_VOID in non-void function");
                 }
-                return List.of();
+                return null;
             }
         }
-        return List.of(new Transition(pc + 1, new FrameState(stack, locs, marks, vecs)));
+        return new FrameState(stack, locs, marks, vecs);
     }
 }

@@ -189,8 +189,6 @@ public final class GvmArena implements AutoCloseable {
     void snapshotFromRuntime(GvmRuntime rt) {
         this.savedSp = rt.sp[GvmRuntime.AUTO_STACK_ID];
         this.savedPeak = rt.peak[GvmRuntime.AUTO_STACK_ID];
-        this.savedOpenVecHdr = rt.openVecHdr[GvmRuntime.AUTO_STACK_ID];
-        this.savedOpenVecLen = rt.openVecLen[GvmRuntime.AUTO_STACK_ID];
     }
 
     public GvmRuntime runtime() {

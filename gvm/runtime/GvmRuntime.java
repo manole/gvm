@@ -198,9 +198,7 @@ public final class GvmRuntime {
         stackCapacities[AUTO_STACK_ID] = a.capacity();
         sp[AUTO_STACK_ID] = a.savedSp();
         peak[AUTO_STACK_ID] = a.savedPeak();
-        markTop[AUTO_STACK_ID] = 0;
-        openVecHdr[AUTO_STACK_ID] = a.savedOpenVecHdr();
-        openVecLen[AUTO_STACK_ID] = a.savedOpenVecLen();
+        openVecHdr[AUTO_STACK_ID] = -1L;
     }
 
     void unbindAutoArena(GvmArena a) {
@@ -213,18 +211,17 @@ public final class GvmRuntime {
             stackCapacities[AUTO_STACK_ID] = prev.capacity();
             sp[AUTO_STACK_ID] = prev.savedSp();
             peak[AUTO_STACK_ID] = prev.savedPeak();
-            markTop[AUTO_STACK_ID] = 0;
-            openVecHdr[AUTO_STACK_ID] = prev.savedOpenVecHdr();
-            openVecLen[AUTO_STACK_ID] = prev.savedOpenVecLen();
+            openVecHdr[AUTO_STACK_ID] = -1L;
         } else {
             attachedArenas[AUTO_STACK_ID] = null;
             stacks[AUTO_STACK_ID] = null;
             stackCapacities[AUTO_STACK_ID] = 0L;
             sp[AUTO_STACK_ID] = 0L;
             peak[AUTO_STACK_ID] = 0L;
-            markTop[AUTO_STACK_ID] = 0;
-            openVecHdr[AUTO_STACK_ID] = -1L;
-            openVecLen[AUTO_STACK_ID] = 0L;
+            if (openVecHdr[AUTO_STACK_ID] != -1L) {
+                openVecHdr[AUTO_STACK_ID] = -1L;
+                openVecLen[AUTO_STACK_ID] = 0L;
+            }
         }
     }
 
@@ -358,6 +355,15 @@ public final class GvmRuntime {
         rt.resets++;
     }
 
+    public static void resetTo(int sid, long savedSp, GvmRuntime rt) {
+        long cur = rt.sp[sid];
+        if (cur > rt.peak[sid]) {
+            rt.peak[sid] = cur;
+        }
+        rt.sp[sid] = savedSp;
+        rt.resets++;
+    }
+
     // -----------------------------------------------------------------------
     // Inline Structs
     // -----------------------------------------------------------------------
@@ -369,6 +375,12 @@ public final class GvmRuntime {
         for (int p = 0; p < aligned; p += 8) {
             seg.putLong(off + p, 0L);
         }
+        return ((long) sid << 56) | (off & 0xFFFFFFFFL);
+    }
+
+    public static long allocStructRaw(int sid, int byteSize, GvmRuntime rt) {
+        int aligned = (byteSize + 7) & ~7;
+        int off = (int) bumpAligned(sid, aligned, rt);
         return ((long) sid << 56) | (off & 0xFFFFFFFFL);
     }
 
@@ -881,6 +893,7 @@ public final class GvmRuntime {
     }
 
     public static long strEq(long aRef, long bRef, GvmRuntime rt) {
+        if (aRef == bRef) return 1L;
         int aSid = (int) (aRef >>> 56);
         int aOff = (int) aRef;
         int bSid = (int) (bRef >>> 56);
@@ -892,7 +905,14 @@ public final class GvmRuntime {
         if (aLen != bLen) {
             return 0L;
         }
-        for (int i = 0; i < aLen; i++) {
+        int i = 0;
+        int limit8 = aLen & ~7;
+        for (; i < limit8; i += 8) {
+            if (aSeg.getLong(aOff + 8 + i) != bSeg.getLong(bOff + 8 + i)) {
+                return 0L;
+            }
+        }
+        for (; i < aLen; i++) {
             if (aSeg.get(aOff + 8 + i) != bSeg.get(bOff + 8 + i)) {
                 return 0L;
             }
@@ -916,11 +936,11 @@ public final class GvmRuntime {
         int totalBytes = (int) (MAP_HEADER_SIZE + cap * MAP_SLOT_SIZE);
         int off = (int) bumpAligned(sid, totalBytes, rt);
         ByteBuffer seg = rt.stacks[sid];
-        for (int p = 0; p < totalBytes; p += 8) {
-            seg.putLong(off + p, 0L);
-        }
         seg.putLong(off, cap);
         seg.putLong(off + 8, 0L);
+        for (int p = MAP_HEADER_SIZE; p < totalBytes; p += MAP_SLOT_SIZE) {
+            seg.putLong(off + p, 0L);
+        }
         return ((long) sid << 56) | (off & 0xFFFFFFFFL);
     }
 
@@ -1018,11 +1038,18 @@ public final class GvmRuntime {
         int srcOff = (int) srcRef;
         int dstOff = (int) bumpAligned(sid, unionSize, rt);
         ByteBuffer dstSeg = rt.stacks[sid];
-        for (int p = 0; p < unionSize; p += 8) {
+        ByteBuffer srcSeg = rt.stacks[srcSid];
+        dstSeg.putLong(dstOff, tag);
+        if (srcSize <= 64) {
+            for (int p = 0; p < srcSize; p += 8) {
+                dstSeg.putLong(dstOff + 8 + p, srcSeg.getLong(srcOff + p));
+            }
+        } else {
+            dstSeg.put(dstOff + 8, srcSeg, srcOff, srcSize);
+        }
+        for (int p = 8 + srcSize; p < unionSize; p += 8) {
             dstSeg.putLong(dstOff + p, 0L);
         }
-        dstSeg.putLong(dstOff, tag);
-        dstSeg.put(dstOff + 8, rt.stacks[srcSid], srcOff, srcSize);
         return ((long) sid << 56) | (dstOff & 0xFFFFFFFFL);
     }
 

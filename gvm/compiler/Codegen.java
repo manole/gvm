@@ -47,7 +47,11 @@ public final class Codegen {
     ) {}
 
     public static Module compile(String src) {
-        return new Codegen().compileProgram(Monomorphizer.monomorphize(Parser.parse(src)));
+        return compile(src, true);
+    }
+
+    static Module compile(String src, boolean verify) {
+        return new Codegen().compileProgram(Monomorphizer.monomorphize(Parser.parse(src)), verify);
     }
 
     private int internString(String s) {
@@ -66,8 +70,8 @@ public final class Codegen {
         if (t.isMap()) {
             if (!t.typeArgs().isEmpty()) {
                 if (t.typeArgs().size() != 2
-                        || !Set.of("Long", "Integer").contains(t.typeArgs().get(0).name())
-                        || !Set.of("Long", "Integer").contains(t.typeArgs().get(1).name())) {
+                        || !isLongBoxedName(t.typeArgs().get(0).name())
+                        || !isLongBoxedName(t.typeArgs().get(1).name())) {
                     throw new CompileException("Only HashMap<Long, Long> / Map<Long, Long> is supported");
                 }
             }
@@ -81,19 +85,32 @@ public final class Codegen {
             if (structMap.containsKey(elem.name())) return ValueType.refVecStruct(region, structMap.get(elem.name()));
             throw new CompileException("Unsupported ArrayList element type ArrayList<" + elem.name() + ">");
         }
-        if (t.name().equals("int")) return inlineField ? ValueType.i64() : ValueType.i32();
-        if (Set.of("long", "Long", "Integer").contains(t.name())) return ValueType.i64();
-        if (t.name().equals("double") || t.name().equals("Double")) return ValueType.f64();
-        if (t.name().equals("boolean") || t.name().equals("Boolean")) return ValueType.boolType();
-        if (t.name().equals("String")) return ValueType.refStr(region);
-        if (structMap.containsKey(t.name())) {
-            int sidx = structMap.get(t.name());
+        String tname = t.name();
+        if (tname.equals("int")) return inlineField ? ValueType.i64() : ValueType.i32();
+        if (tname.equals("long") || tname.equals("Long") || tname.equals("Integer")) return ValueType.i64();
+        if (tname.equals("double") || tname.equals("Double")) return ValueType.f64();
+        if (tname.equals("boolean") || tname.equals("Boolean")) return ValueType.boolType();
+        if (tname.equals("String")) return ValueType.refStr(region);
+        if (structMap.containsKey(tname)) {
+            int sidx = structMap.get(tname);
             return inlineField ? ValueType.structVal(sidx) : ValueType.refStruct(region, sidx);
         }
-        if (unionMap.containsKey(t.name())) {
-            return ValueType.refUnion(region, unionMap.get(t.name()));
+        if (unionMap.containsKey(tname)) {
+            return ValueType.refUnion(region, unionMap.get(tname));
         }
-        throw new CompileException("Unknown type '" + t.name() + "'");
+        throw new CompileException("Unknown type '" + tname + "'");
+    }
+
+    private static boolean isLongBoxedName(String name) {
+        return name.equals("Long") || name.equals("Integer");
+    }
+
+    private static Set<Integer> addRegionToSet(Set<Integer> base, int r) {
+        if (base.isEmpty()) return Set.of(r);
+        Set<Integer> res = new HashSet<>(base.size() + 2);
+        res.addAll(base);
+        res.add(r);
+        return res;
     }
 
     private boolean isValueClass(ClassDecl cd) {
@@ -131,7 +148,7 @@ public final class Codegen {
         visited.add(sidx);
     }
 
-    private Module compileProgram(Program prog) {
+    private Module compileProgram(Program prog, boolean verify) {
         // Pass 1: register value classes
         List<ClassDecl> valueClasses = new ArrayList<>();
         for (ClassDecl cd : prog.classes()) {
@@ -293,7 +310,7 @@ public final class Codegen {
         }
 
         Module mod = new Module(structs, unions, stringPool, functions, entryIdx);
-        Verifier.verifyModule(mod);
+        if (verify) Verifier.verifyModule(mod);
         return mod;
     }
 
@@ -1188,7 +1205,10 @@ public final class Codegen {
                 return inferNumericKind(ue.operand());
             }
             if (e instanceof BinaryExpr be) {
-                if (Set.of("&&", "||", "==", "!=", "<", "<=", ">", ">=").contains(be.op())) return TypeKind.BOOL;
+                switch (be.op()) {
+                    case "&&", "||", "==", "!=", "<", "<=", ">", ">=" -> { return TypeKind.BOOL; }
+                    default -> {}
+                }
                 TypeKind lk = inferNumericKind(be.left());
                 TypeKind rk = inferNumericKind(be.right());
                 if (lk == TypeKind.F64 || rk == TypeKind.F64) return TypeKind.F64;
@@ -1520,8 +1540,7 @@ public final class Codegen {
          * Leaves the struct ref on top of the stack. Recursively inlines nested trivial NewExprs.
          */
         private void emitInlineStructInit(StructDef sd, int[] fieldToArg, List<Expr> args, int dstRegion, Set<Integer> av) {
-            Set<Integer> childAvoid = new HashSet<>(av);
-            childAvoid.add(dstRegion);
+            Set<Integer> childAvoid = av.contains(dstRegion) ? av : addRegionToSet(av, dstRegion);
             for (int fidx = 0; fidx < sd.fields.size(); fidx++) {
                 FieldDef fdef = sd.fields.get(fidx);
                 Expr argExpr = args.get(fieldToArg[fidx]);
@@ -1572,14 +1591,14 @@ public final class Codegen {
             if (targetR >= 0 && !openVecRegions.contains(targetR) && !av.contains(targetR)) r = targetR;
             else { r = pickFreeScratchRegion(expr.line(), av); ensureMarked(r); }
 
-            emit(Op.ALLOC_STRUCT, r, sidx);
-            ValueType objVt = ValueType.refStruct(r, sidx);
-
             int[] trivialMap = findTrivialCtorFieldMap(cname, expr.args().size());
+            ValueType objVt = ValueType.refStruct(r, sidx);
             if (trivialMap != null) {
+                emit(sd.fields.isEmpty() ? Op.ALLOC_STRUCT : Op.ALLOC_STRUCT_RAW, r, sidx);
                 emitInlineStructInit(sd, trivialMap, expr.args(), r, av);
                 return objVt;
             }
+            emit(Op.ALLOC_STRUCT, r, sidx);
 
             String ctorKey = cname + "#" + expr.args().size();
             if (constructors.containsKey(ctorKey)) {
@@ -1591,8 +1610,7 @@ public final class Codegen {
                 emit(Op.LOAD_LOCAL, objLoc);
                 List<ValueType> argTypes = new ArrayList<>();
                 argTypes.add(objVt);
-                Set<Integer> childAvoid = new HashSet<>(av);
-                childAvoid.add(r);
+                Set<Integer> childAvoid = av.contains(r) ? av : addRegionToSet(av, r);
                 for (int i = 0; i < expr.args().size(); i++) {
                     ValueType expectedPt = ctorSig.paramTypes().get(i + 1);
                     ValueType at = compileExprExpected(expr.args().get(i), expectedPt, -1, childAvoid);
